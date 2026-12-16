@@ -33,7 +33,7 @@ npx -y parallelpreview-mcp install claude-code   # or: codex, cursor, gemini
 Claude Code plugin (the adapter at this release, its feedback hooks and the ParallelPreview skill):
 
 ```bash
-claude plugin marketplace add parallel-sandbox/parallelsandbox-mcp
+claude plugin marketplace add parallel-preview/parallelpreview-mcp
 claude plugin install parallelpreview@parallelpreview
 ```
 
@@ -45,14 +45,14 @@ Any other MCP client: run `npx -y parallelpreview-mcp` as a stdio server.
 Gemini CLI extension (the same adapter and skill):
 
 ```bash
-gemini extensions install https://github.com/parallel-sandbox/parallelsandbox-mcp
+gemini extensions install https://github.com/parallel-preview/parallelpreview-mcp
 ```
 
 The skill alone, for any agent that reads skills (`skills/parallelpreview/SKILL.md`, also at
 https://parallelpreview.com/skill/SKILL.md):
 
 ```bash
-npx skills add parallel-sandbox/parallelsandbox-mcp
+npx skills add parallel-preview/parallelpreview-mcp
 ```
 
 The plugin and the extension start `npx -y parallelpreview-mcp@<version>`, pinned to the release they come with.
@@ -317,5 +317,5 @@ use `sandbox_report` with the report ID from the app to recover that report.
 
 ## Source and issues
 
-Source: https://github.com/parallel-sandbox/parallelsandbox-mcp. Report bugs there as issues, or from inside a session
+Source: https://github.com/parallel-preview/parallelpreview-mcp. Report bugs there as issues, or from inside a session
 with the `sandbox_feedback` tool. MIT licensed.

@@ -43,10 +43,10 @@
   "homepage": "https://parallelpreview.com/en/docs/quickstart",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/parallel-sandbox/parallelsandbox-mcp.git"
+    "url": "git+https://github.com/parallel-preview/parallelpreview-mcp.git"
   },
   "bugs": {
-    "url": "https://github.com/parallel-sandbox/parallelsandbox-mcp/issues"
+    "url": "https://github.com/parallel-preview/parallelpreview-mcp/issues"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0"
