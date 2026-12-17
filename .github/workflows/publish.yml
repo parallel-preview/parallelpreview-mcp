@@ -1,0 +1,26 @@
+# Runs in the public mirror (parallel-preview/parallelpreview-mcp), where this folder is the repository root.
+# npm trusts this workflow for parallelpreview-mcp (trusted publishing): it publishes with a short-lived OIDC
+# credential and provenance, no stored token.
+name: Publish to npm
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Tag names the package version
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(node -p 'require("./package.json").version')"
+      - run: npm publish
