@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// parallelsandbox-mcp: stdio in, ParallelPreview Streamable HTTP out.
-// Every tool call is forwarded to https://mcp.parallelsandbox.com/mcp with OAuth (or an optional API key), except sandbox_sync,
+// parallelpreview-mcp: stdio in, ParallelPreview Streamable HTTP out.
+// Every tool call is forwarded to https://mcp.parallelpreview.com/mcp with OAuth (or an optional API key), except sandbox_sync,
 // which compares the local directory with the box, tars only the files that differ and uploads them through
 // POST /v1/boxes/{id}/sync.
 

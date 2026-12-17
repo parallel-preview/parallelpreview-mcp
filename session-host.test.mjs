@@ -20,8 +20,8 @@ async function configuration(label) {
     socketPath: path.join(stateDir, "host.sock"), token: randomBytes(32).toString("hex"),
     agentId: randomBytes(12).toString("base64url"),
     adapterPath: fileURLToPath(new URL("./index.mjs", import.meta.url)),
-    apiUrl: process.env.PARALLELSANDBOX_API_URL || "https://api.parallelsandbox.com",
-    mcpUrl: process.env.PARALLELSANDBOX_MCP_URL || "https://mcp.parallelsandbox.com/mcp" };
+    apiUrl: process.env.PARALLELSANDBOX_API_URL || "https://api.parallelpreview.com",
+    mcpUrl: process.env.PARALLELSANDBOX_MCP_URL || "https://mcp.parallelpreview.com/mcp" };
 }
 
 async function stop(host) {

@@ -51,11 +51,11 @@ export function clientDisplayName(info) {
   return String(info?.title || name).replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 60);
 }
 
-// 連上之後導去的「已連上」頁：開在登入（同意頁）的那個 App 網域，才是已登入的狀態。那是 control 的 APP_URL（兩個 App 網域的登入各自記）；
-// APP_URL 換網域時這裡一起換。自己架的 MCP 網址不在表上，回 null，照舊顯示轉接器自己的連線頁。
+// 兩個正式 MCP 入口的同意頁都開在 control 的 APP_URL，連線完成頁也要在同一個網域才能讀取登入狀態。
+const PRODUCTION_APP_ORIGIN = "https://app.parallelpreview.com";
 const CONNECTED_APP_ORIGINS = {
-  "mcp.parallelpreview.com": "https://app.parallelsandbox.com",
-  "mcp.parallelsandbox.com": "https://app.parallelsandbox.com",
+  "mcp.parallelpreview.com": PRODUCTION_APP_ORIGIN,
+  "mcp.parallelsandbox.com": PRODUCTION_APP_ORIGIN,
   "mcp.dev.parallelsandbox.com": "https://app.dev.parallelsandbox.com",
 };
 

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { attachReview, attachSiblings, codexQueue, codexThreadId, createFeedbackRoute, credentialKey, desktopCodex, followUpText, hostCodexCli, mailFor, paths, presenceFile, PRESENCE_STALE_MS, readJson, relayFeaturesFile, runRelay, sessionKey, sleep, spawnDetachedRelay, takeMail, TICKET_LIFETIME_MS, ticketKey, VERSION, versionBelow, waiterPidFile, waiterRunning, writeJson } from "./feedback-relay.mjs";
+import { attachReview, attachSiblings, codexCloudTurn, codexQueue, codexThreadId, createFeedbackRoute, credentialKey, desktopCodex, followUpText, hostCodexCli, mailFor, paths, presenceFile, PRESENCE_STALE_MS, readJson, relayFeaturesFile, runRelay, sessionKey, sleep, spawnDetachedRelay, takeMail, TICKET_LIFETIME_MS, ticketKey, VERSION, versionBelow, waiterPidFile, waiterRunning, writeJson } from "./feedback-relay.mjs";
 import { desktopConversation, foregroundHookArgs, hookInput, hostAncestors, hostGone, hostRunsHookInForeground, isClaudeCodeHook, reviewAwaitsPerson, reviewFromResult, runHook } from "./feedback-hook.mjs";
 import { hooksInstalled, hostConfig, hostFromClient, install, installNote, mergeHooks, reviewInstallNote, selfCommand, setupInstructions } from "./feedback-install.mjs";
 
@@ -119,6 +119,56 @@ console.log("Queued message q-1 for thread " + process.argv[process.argv.indexOf
     assert.deepEqual(calls(), [["app-server", "daemon", "start"], ["queue", "--thread", T, "--message", "follow-up"]], "without a daemon the message stays queued for the thread's next start");
   } finally { delete process.env.DAEMON_FAILS; }
   assert.equal(await codexQueue({ cliPath, threadId: T }, "follow-up", { platform: "darwin", wake: async () => { throw new Error("Codex Desktop is not installed"); } }), "q-1");
+});
+
+// A codex whose `queue` answers like the Codex on a machine that does not keep the thread (codex 0.178, 12/17), and whose
+// `exec resume --cloud` acts as CLOUD says: start a turn and keep streaming, refuse (busy), or lose the outcome.
+function cloudCodex(dir) {
+  const cliPath = join(dir, "codex");
+  const log = join(dir, "calls.jsonl");
+  writeFileSync(cliPath, `#!${process.execPath}
+const args = process.argv.slice(2);
+process.getBuiltinModule("fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
+if (args[0] === "queue") { console.error("Error: failed to queue session message: thread/queue/add failed: failed to read thread: invalid thread-store request: no rollout found for thread id " + args[2] + " (code -32603)"); process.exit(1); }
+if (args[0] !== "exec") process.exit(2);
+const thread = args[args.length - 2], mode = process.env.CLOUD || "start";
+console.error("Reading additional input from stdin. Close stdin to start the turn.");
+if (mode === "busy") { console.error("Error: remote thread already has an active turn"); process.exit(1); }
+if (mode === "unknown") { console.error("Error: thread/resume failed: mutation outcome unknown; do not automatically retry (code -32000)"); process.exit(1); }
+console.log("not json");
+console.log(JSON.stringify({ type: "thread.started", thread_id: mode === "other" ? "00000000-0000-8000-8000-000000000000" : thread }));
+console.log(JSON.stringify({ type: "turn.started" }));
+setTimeout(() => process.getBuiltinModule("fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(["still running"]) + "\\n"), 30_000);
+`, { mode: 0o700 });
+  return { cliPath, calls: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []) };
+}
+
+test("codex queue: a thread the Codex on this machine does not keep starts its next turn in Codex Cloud; other failures stay failures", async () => {
+  const dir = tmp();
+  const { cliPath } = cloudCodex(dir);
+  const sent = [];
+  const cloudTurn = async (target, message) => { sent.push([target.threadId, message]); return target.threadId; };
+  assert.equal(await codexQueue({ cliPath, threadId: T }, "follow-up", { platform: "darwin", wake: async () => assert.fail("a cloud thread is not woken in Codex Desktop"), cloudTurn }), T);
+  assert.deepEqual(sent, [[T, "follow-up"]]);
+  const failing = join(dir, "failing");
+  writeFileSync(failing, `#!${process.execPath}\nconsole.error("Error: thread/queue/add failed: permission denied"); process.exit(1);\n`, { mode: 0o700 });
+  await assert.rejects(codexQueue({ cliPath: failing, threadId: T }, "follow-up", { platform: "darwin", cloudTurn }), (err) => /codex queue failed: .*permission denied/.test(err.message) && err.uncertain === false);
+  assert.equal(sent.length, 1, "only Codex's answer that it does not keep the thread sends it to the cloud");
+});
+
+test("Codex Cloud turn: delivered once the turn started, stopped there; a busy thread is sent again later; a lost outcome is not", async () => {
+  const dir = tmp();
+  const { cliPath, calls } = cloudCodex(dir);
+  const env = { ...process.env, CLOUD: "start" };
+  const started = Date.now();
+  assert.equal(await codexCloudTurn({ cliPath, threadId: T }, "follow-up", { env, cwd: dir }), T);
+  assert.ok(Date.now() - started < 10_000, "the command is stopped once the turn started, not when the turn ends");
+  assert.deepEqual(calls(), [["exec", "resume", "--cloud", "--json", "--skip-git-repo-check", T, "follow-up"]]);
+  await sleep(200);
+  await assert.rejects(codexCloudTurn({ cliPath, threadId: T }, "follow-up", { env: { ...env, CLOUD: "busy" }, cwd: dir }), (err) => /already has an active turn/.test(err.message) && err.uncertain === false && !/Reading additional input/.test(err.message));
+  await assert.rejects(codexCloudTurn({ cliPath, threadId: T }, "follow-up", { env: { ...env, CLOUD: "unknown" }, cwd: dir }), (err) => err.uncertain === true);
+  await assert.rejects(codexCloudTurn({ cliPath, threadId: T }, "follow-up", { env: { ...env, CLOUD: "other" }, cwd: dir }), (err) => /turn started in thread 00000000/.test(err.message) && err.uncertain === true);
+  await assert.rejects(codexCloudTurn({ cliPath, threadId: T }, "follow-up", { env: { ...env, CLOUD: "start" }, cwd: dir, timeoutMs: 1, spawnProcess: () => { const { EventEmitter } = process.getBuiltinModule("events"); const c = new EventEmitter(); c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.kill = () => {}; return c; } }), (err) => err.uncertain === true, "a turn that may have started without Codex saying so is never sent twice");
 });
 
 test("relay versions compare by number; a relay that names none is older", () => {

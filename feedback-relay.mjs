@@ -16,6 +16,9 @@
 //                          nothing has loaded is loaded so that it runs: Codex Desktop opens its wake link
 //                          (codex://threads/wake/<thread id>, which also starts Desktop when it is closed), and for the
 //                          CLI the daemon is started and the queue command resumes the thread there (--resume).
+//                          A thread in Codex Cloud (the ChatGPT app keeps it there and runs its tools on this machine)
+//                          is not kept by the Codex on this machine: `codex exec resume --cloud` starts its next turn
+//                          there instead.
 //               and acknowledges host acceptance only after the host took the follow-up.
 //               A Claude Code follow-up no waiter is left to take (the conversation is closed or was stopped
 //               by Claude Desktop) continues that session with `claude --resume`, once the person agreed to that at
@@ -244,8 +247,8 @@ export function createFeedbackRoute({ apiUrl, mcpUrl, agentId, authorizedFetch, 
       writeJson(file, ticket);
       await spawnRelay({ dir, credKey, env, log });
       if (threadId && !ticket.codex) return { automatic: false, host: "codex", reason: "codex_cli_not_found", note: "Set PSBX_CODEX_CLI to this host's absolute codex executable." };
-      // The follow-up goes into the thread's own Codex queue and runs as its next turn (see codexQueue).
-      if (ticket.codex) return { automatic: true, host: "codex", route: desktopCodex(ticket.codex.cliPath, platform) ? "codex queue, woken in Codex Desktop" : "codex queue, resumed in the Codex app-server daemon", threadId };
+      // The follow-up runs as the thread's next turn, through the Codex that holds the thread (see codexQueue).
+      if (ticket.codex) return { automatic: true, host: "codex", route: desktopCodex(ticket.codex.cliPath, platform) ? "codex queue, woken in Codex Desktop; a Codex Cloud thread's next turn in Codex Cloud" : "codex queue, resumed in the Codex app-server daemon; a Codex Cloud thread's next turn in Codex Cloud", threadId };
       return { automatic: "when_hooks_installed", host: clientName || "unknown", route: "host hook" };
     },
     // The original conversation read this exact report: the App receipt becomes `read`. A design report is read without
@@ -866,14 +869,23 @@ export async function wakeCodexDesktop(threadId, { open = (url) => run("open", [
   await open(`codex://threads/wake/${threadId}`);
 }
 
-// Hands one follow-up to its Codex thread, as Codex's own queued message: a Codex with the thread loaded runs it as the
-// thread's next turn, after a turn that is running. One that is not loaded is loaded so that it runs:
+// Codex's answer when the threads it keeps on this machine do not include the thread (codex 0.178).
+const NOT_ON_THIS_MACHINE = /no rollout found for thread id/i;
+const cliError = (err) => (err.stderr || err.message || "").toString().split("\n").filter((l) => l && !/ignoring|unrecognized|is ignored|Reading additional input from stdin/i.test(l)).slice(-2).join(" ");
+
+// Hands one follow-up to its Codex thread as the thread's next turn, through the Codex that holds the thread. Codex keeps
+// a thread on this machine (Codex Desktop's app-server, the Codex CLI's app-server daemon) or in Codex Cloud (a thread
+// in the ChatGPT app whose tools run on this machine through Codex's exec-server).
+// The Codex on this machine takes it as its own queued message: a Codex with the thread loaded runs it after a turn that
+// is running. One that is not loaded is loaded so that it runs:
 //   Codex Desktop  the wake link (wakeCodexDesktop);
 //   Codex CLI      the app-server daemon the CLI runs its threads in (they stay there after the terminal closes) is
 //                  started when it is not running, and `queue --resume` loads the thread there. A daemon that cannot be
 //                  started leaves the message queued for the thread's next start.
-// Returns the queued message id; an error marked uncertain may have queued it.
-export async function codexQueue(target, message, { wake = wakeCodexDesktop, exec = (cmd, args, opts) => run(cmd, args, opts), platform = process.platform } = {}) {
+// A thread the Codex on this machine does not keep is in Codex Cloud, and the follow-up starts its next turn there
+// (codexCloudTurn).
+// Returns the queued message id, or the cloud thread whose turn started; an error marked uncertain may have delivered it.
+export async function codexQueue(target, message, { wake = wakeCodexDesktop, exec = (cmd, args, opts) => run(cmd, args, opts), cloudTurn = codexCloudTurn, platform = process.platform } = {}) {
   accessSync(target.cliPath, constants.X_OK);
   const env = { ...process.env, ...(target.codexHome ? { CODEX_HOME: target.codexHome } : {}) };
   const desktop = desktopCodex(target.cliPath, platform);
@@ -886,10 +898,41 @@ export async function codexQueue(target, message, { wake = wakeCodexDesktop, exe
     return m[1];
   } catch (err) {
     if (err.uncertain) throw err;
-    const e = new Error(`codex queue failed: ${(err.stderr || err.message || "").toString().split("\n").filter((l) => l && !/ignoring|unrecognized|is ignored/i.test(l)).slice(-2).join(" ")}`);
+    if (err.killed !== true && NOT_ON_THIS_MACHINE.test((err.stderr || err.message || "").toString())) return cloudTurn(target, message, { env });
+    const e = new Error(`codex queue failed: ${cliError(err)}`);
     e.uncertain = err.killed === true; // A timed-out command may have written the queue row.
     throw e;
   }
+}
+
+// Starts a Codex Cloud thread's next turn with the follow-up: `codex exec resume --cloud` sends it to the thread in Codex
+// Cloud, and the turn runs there with the thread's own model, environment and permissions, shown in the ChatGPT app like
+// a message the person sent. The turn goes on in the cloud after this command stops, so the command is stopped once
+// Codex reports the turn started. A thread that is running a turn refuses another ("remote thread already has an active
+// turn"): nothing was sent, and the next round sends it again after that turn ended.
+export function codexCloudTurn(target, message, { env = process.env, cwd = homedir(), timeoutMs = 180_000, spawnProcess = spawn } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawnProcess(target.cliPath, ["exec", "resume", "--cloud", "--json", "--skip-git-repo-check", target.threadId, message], { env, cwd, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "", stderr = "", thread = "", settled = false;
+    const settle = (fn) => { if (settled) return; settled = true; clearTimeout(timer); fn(); };
+    const fail = (text, uncertain) => { const e = new Error(`codex exec resume --cloud failed: ${text}`); e.uncertain = uncertain; reject(e); };
+    const timer = setTimeout(() => { child.kill(); settle(() => fail("no turn started in time", true)); }, timeoutMs); // It may have started one.
+    child.stdout.on("data", (chunk) => {
+      out += chunk;
+      for (let i; (i = out.indexOf("\n")) >= 0; out = out.slice(i + 1)) {
+        let event = null;
+        try { event = JSON.parse(out.slice(0, i)); } catch { continue; }
+        if (event?.type === "thread.started") thread = event.thread_id;
+        if (event?.type !== "turn.started") continue;
+        child.kill();
+        settle(() => (thread === target.threadId ? resolve(thread) : fail(`the turn started in thread ${thread || "(none named)"}`, true)));
+      }
+    });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("error", (err) => settle(() => fail(err.message, false)));
+    // Codex marks a request whose outcome it could not learn; such a turn may have started and is not sent again.
+    child.on("close", () => settle(() => fail(cliError({ stderr }) || "no turn started", /outcome (may be )?unknown/i.test(stderr))));
+  });
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1] && process.argv[2] === "relay") {

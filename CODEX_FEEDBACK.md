@@ -25,6 +25,14 @@ This is how it works, as observed with Codex Desktop 26.1201 (codex 0.174) and t
      with `--resume`, which loads the thread there.
 
    The turn runs with the thread's own model, folder and permission settings.
+4. **A thread in Codex Cloud gets its next turn there.** The ChatGPT app keeps some Codex threads in Codex Cloud and
+   runs their tools on this machine through Codex's exec-server, which starts its own MCP servers. The Codex on this
+   machine does not keep such a thread, and `codex queue` answers `no rollout found for thread id`. The relay then runs
+   `codex exec resume --cloud --json <thread id> <follow-up>`: the turn starts in Codex Cloud with the thread's own model,
+   environment and permissions, and the ChatGPT app shows it in the conversation. The relay stops the command once Codex
+   reports `turn.started`; the turn runs on in the cloud. While the thread runs a turn, Codex refuses another (`remote
+   thread already has an active turn`), and the relay sends the follow-up again on a later round, after that turn ended
+   (codex 0.178, 12/17).
 
 The relay keeps a journal per feedback: it is written before the queue command runs, and a queue attempt whose outcome
 is unknown is never repeated, so Codex never runs the same follow-up twice. The relay acknowledges the App receipt once

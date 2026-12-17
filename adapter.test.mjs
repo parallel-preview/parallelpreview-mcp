@@ -578,9 +578,9 @@ test("control 的工具清單改版：送 tools/list_changed 叫 client 重抓",
 });
 
 test("連線錯誤講清楚斷在哪一段與原因（err.cause）", () => {
-  const err = new TypeError("fetch failed", { cause: Object.assign(new Error("getaddrinfo ENOTFOUND mcp.parallelsandbox.com"), { code: "ENOTFOUND" }) });
+  const err = new TypeError("fetch failed", { cause: Object.assign(new Error("getaddrinfo ENOTFOUND mcp.parallelpreview.com"), { code: "ENOTFOUND" }) });
   const text = networkFailure(err);
-  assert.match(text, /^connection from this computer to ParallelPreview \(.+\) failed: fetch failed \(ENOTFOUND: getaddrinfo ENOTFOUND mcp\.parallelsandbox\.com\)$/);
+  assert.match(text, /^connection from this computer to ParallelPreview \(.+\) failed: fetch failed \(ENOTFOUND: getaddrinfo ENOTFOUND mcp\.parallelpreview\.com\)$/);
   assert.match(networkFailure(new Error("socket hang up")), /failed: socket hang up$/);
   assert.notEqual(toolsHash([{ name: "a" }]), toolsHash([{ name: "a", inputSchema: { required: ["goal"] } }]));
 });
@@ -1063,7 +1063,7 @@ test("a lost sandbox_start is matched to the box this conversation just created"
 
 // 連線還沒建立就失敗（DNS、拒絕連線）：碼在 fetch 錯誤的 cause 裡，這種請求沒送出去，可以安全重試。
 test("network errors before the request is sent are recognised from the cause chain", () => {
-  const dns = new TypeError("fetch failed", { cause: Object.assign(new Error("getaddrinfo ENOTFOUND mcp.parallelsandbox.com"), { code: "ENOTFOUND" }) });
+  const dns = new TypeError("fetch failed", { cause: Object.assign(new Error("getaddrinfo ENOTFOUND mcp.parallelpreview.com"), { code: "ENOTFOUND" }) });
   assert.equal(networkCode(dns), "ENOTFOUND");
   const reset = new TypeError("fetch failed", { cause: Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }) });
   assert.equal(networkCode(reset), "");
