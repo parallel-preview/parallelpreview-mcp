@@ -2,7 +2,7 @@
 // end-to-end proof that Claude or Codex received a real report.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -138,5 +138,33 @@ test("a design version drawn without a box id gets its feedback ticket", async (
     const ticket = tickets.find(t => t.reviewId === "dsn_unit");
     assert.ok(ticket);
     assert.equal(Object.hasOwn(ticket, "boxId"), false);
+  } finally { await f.close(); }
+});
+
+test("a busy Codex thread receives the pending pointer on its next MCP result and reading it clears it", async () => {
+  const dir = await mkdtemp(join(feedbackDir, "busy-route-"));
+  const f = await adapterFixture("", {PSBX_CODEX_CLI: "/unit/codex", PSBX_FEEDBACK_DIR: dir}, undefined, "codex-mcp-client");
+  try {
+    const request = (name, args, _meta = codexMeta) => f.call("tools/call", {name, arguments: args, _meta});
+    await request("sandbox_review", {id:"box-a",what:"fixture"});
+    const [ticket] = (await readdir(join(dir, "tickets"))).filter(n => n.endsWith(".json"));
+    const {credKey} = JSON.parse(await readFile(join(dir, "tickets", ticket), "utf8"));
+    const reportId = "d625ac61-c3fc-41c0-a0a3-a9f7df401137";
+    await mkdir(join(dir, "journal"), {recursive: true, mode: 0o700});
+    const file = join(dir, "journal", "0123456789012345678901234567890123456789.json");
+    await writeFile(file, JSON.stringify({credKey, target: THREAD, host:"codex", consumerId:"unit-consumer", agentId:"unit-agent", state:"busy",
+      eventId:"unit-event", reviewId:"unit-review", boxId:"box-a", busyAt:Date.now(), reportId, leaseToken:"unit-lease"}));
+    const other = await request("sandbox_status", {id:"box-a"}, {threadId:"01a0f429-b209-77a2-b784-000000000000"});
+    assert.equal(JSON.stringify(other).includes(reportId), false);
+    const current = await request("sandbox_status", {id:"box-a"});
+    assert.ok(current.content.some(c => c.text?.includes(reportId) && c.text.includes("sandbox_report")));
+    assert.equal(JSON.stringify(current).includes("unit-lease"),false);
+    assert.equal(f.requests.filter(r=>r.url.endsWith("/ack")).length,0);
+    await request("sandbox_report",{id:"box-a", reportId, recordingId:"recording", at:"0:03"});
+    assert.equal(JSON.parse(await readFile(file, "utf8")).state,"busy","a single frame is not the report");
+    assert.equal(f.requests.filter(r=>r.url.endsWith("/ack")).length,0);
+    await request("sandbox_report",{id:"box-a", reportId});
+    assert.equal(JSON.parse(await readFile(file, "utf8")).state,"read");
+    assert.equal(f.requests.find(r=>r.url.endsWith("/ack")).body.state,"read");
   } finally { await f.close(); }
 });

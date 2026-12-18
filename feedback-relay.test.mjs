@@ -165,7 +165,7 @@ test("Codex Cloud turn: delivered once the turn started, stopped there; a busy t
   assert.ok(Date.now() - started < 10_000, "the command is stopped once the turn started, not when the turn ends");
   assert.deepEqual(calls(), [["exec", "resume", "--cloud", "--json", "--skip-git-repo-check", T, "follow-up"]]);
   await sleep(200);
-  await assert.rejects(codexCloudTurn({ cliPath, threadId: T }, "follow-up", { env: { ...env, CLOUD: "busy" }, cwd: dir }), (err) => /already has an active turn/.test(err.message) && err.uncertain === false && !/Reading additional input/.test(err.message));
+  await assert.rejects(codexCloudTurn({ cliPath, threadId: T }, "follow-up", { env: { ...env, CLOUD: "busy" }, cwd: dir }), (err) => /already has an active turn/.test(err.message) && err.busy === true && err.uncertain === false && !/Reading additional input/.test(err.message));
   await assert.rejects(codexCloudTurn({ cliPath, threadId: T }, "follow-up", { env: { ...env, CLOUD: "unknown" }, cwd: dir }), (err) => err.uncertain === true);
   await assert.rejects(codexCloudTurn({ cliPath, threadId: T }, "follow-up", { env: { ...env, CLOUD: "other" }, cwd: dir }), (err) => /turn started in thread 00000000/.test(err.message) && err.uncertain === true);
   await assert.rejects(codexCloudTurn({ cliPath, threadId: T }, "follow-up", { env: { ...env, CLOUD: "start" }, cwd: dir, timeoutMs: 1, spawnProcess: () => { const { EventEmitter } = process.getBuiltinModule("events"); const c = new EventEmitter(); c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.kill = () => {}; return c; } }), (err) => err.uncertain === true, "a turn that may have started without Codex saying so is never sent twice");
@@ -1200,4 +1200,133 @@ test("an adapter hands its heartbeat only to a relay that sends it", async () =>
   writeJson(relayFeaturesFile(dir, credFor()), { pid: 999, presence: true });
   assert.equal(await running.trackPresence({ client: "" }), false, "the features file of a relay that is gone");
   assert.equal(readJson(presenceFile(dir, "agentA")).pid, process.pid);
+});
+
+const liveCodex = { clientName: "codex-mcp-client", meta: { threadId: T } };
+const busyRef = { boxId: "box1", reviewId: "rev1", reportId: RID };
+const refuseActive = async () => { throw Object.assign(new Error("remote thread already has an active turn"), { busy: true, uncertain: false }); };
+
+test("busy Cloud report survives a relay restart; only this thread gets the pointer and can acknowledge reading", async () => {
+  const dir = tmp(), be = backend([busyRef]);
+  const a = route(dir, { authorizedFetch: be.fetchImpl });
+  await a.trackReview({ ...busyRef, ...liveCodex });
+  const opts = { dir, credKey: credOf(dir), fetchImpl: be.fetchImpl, once: true };
+  await runRelay({ ...opts, queue: refuseActive });
+  assert.equal(be.acked.size, 0);
+  const other = { ...liveCodex, meta: { threadId: "01a0f429-b209-77a2-b784-000000000000" } };
+  assert.deepEqual(a.pendingCodex(other), []);
+  assert.deepEqual(route(dir, {env:{PARALLELSANDBOX_API_KEY:"other"}}).pendingCodex(liveCodex), []);
+  assert.equal(await a.onReportRead({ ...busyRef, ...other }), false);
+  assert.deepEqual(a.pendingCodex({ ...liveCodex, exclude: RID }), []);
+  assert.deepEqual(a.pendingCodex(liveCodex), [followUpText(busyRef)]);
+  assert.deepEqual(a.pendingCodex(liveCodex), []);
+  assert.equal(be.acked.size, 0);
+  assert.equal(await a.onReportRead({ ...busyRef, ...liveCodex }), true);
+  assert.equal(be.acked.get(RID), "read");
+  await runRelay({ ...opts, queue: async () => assert.fail("read report requeued") });
+  assert.deepEqual(route(dir).pendingCodex(liveCodex), []);
+});
+
+test("busy Cloud report retries once when idle; no premature host acceptance", async () => {
+  const dir = tmp(), be = backend([busyRef]);
+  await route(dir).trackReview({ ...busyRef, ...liveCodex });
+  const opts = { dir, credKey: credOf(dir), fetchImpl: be.fetchImpl, once: true };
+  await runRelay({ ...opts, queue: refuseActive });
+  assert.equal(be.acked.size, 0);
+  let calls = 0;
+  const queue = async (target, msg) => { calls++; assert.equal(target.threadId, T); assert.equal(msg, followUpText(busyRef)); return "ok"; };
+  await runRelay({ ...opts, queue });
+  await runRelay({ ...opts, queue });
+  assert.equal(calls, 1);
+  assert.equal(be.acked.get(RID), "host_accepted");
+});
+
+test("uncertain Cloud delivery is never replayed and a verified read on the exact thread reconciles it", async () => {
+  const dir = tmp(), be = backend([busyRef]);
+  const a = route(dir, { authorizedFetch: be.fetchImpl });
+  await a.trackReview({ ...busyRef, ...liveCodex });
+  const opts = { dir, credKey: credOf(dir), fetchImpl: be.fetchImpl, once: true };
+  await assert.rejects(runRelay({ ...opts, queue: async () => {throw Object.assign(new Error("unknown"),{uncertain:true});} }));
+  await runRelay({ ...opts, queue: async () => assert.fail("duplicate") });
+  assert.equal(await a.onReportRead(busyRef), false);
+  assert.equal(await a.onReportRead({ ...busyRef, ...liveCodex }), true);
+  assert.equal(be.acked.get(RID), "read");
+});
+
+test("a real read arriving while a Cloud launch is pending wins over the subsequent busy result", async () => {
+  const dir = tmp(), be = backend([busyRef]);
+  const a = route(dir, { authorizedFetch: be.fetchImpl });
+  await a.trackReview({ ...busyRef, ...liveCodex });
+  await runRelay({dir,credKey:credOf(dir),fetchImpl:be.fetchImpl,once:true,queue:async () => {
+    assert.equal(await a.onReportRead({ ...busyRef, ...liveCodex }), true);
+    await refuseActive();
+  }});
+  assert.equal(be.acked.get(RID),"read");
+  assert.deepEqual(a.pendingCodex(liveCodex), []);
+});
+
+test("a busy Cloud turn clears before the 120-second lease ends without a second server delivery", async () => {
+  const dir = tmp(), be = backend([busyRef]), ac = new AbortController();
+  await route(dir).trackReview({ ...busyRef, ...liveCodex });
+  let sent = 0, claimed = 0;
+  const fetchImpl = async (url, init) => {
+    if (url.endsWith("/claim")) {
+      if (!JSON.parse(init.body).consumers?.length || claimed) {
+        await sleep(80, init.signal);
+        return json(200, {events:[], gone:[]});
+      }
+      const response = await be.fetchImpl(url, init);
+      const body = await response.json();
+      for (const event of body.events) {
+        claimed++;
+        event.leaseExpiresAt = new Date(Date.now()+120000).toISOString();
+      }
+      return json(200,body);
+    }
+    const response = await be.fetchImpl(url,init);
+    if (url.endsWith("/ack")) setImmediate(() => ac.abort());
+    return response;
+  };
+  const timer = setTimeout(() => ac.abort(), 12000);
+  try {
+    await runRelay({ dir, credKey:credOf(dir), fetchImpl, signal:ac.signal, scanMs:40, queue:async target=>{
+      assert.equal(target.threadId,T);
+      if (++sent === 1) return refuseActive();
+      assert.equal(be.acked.size,0);
+      return "queued-in-original-thread";
+    }});
+  } finally { clearTimeout(timer); }
+  assert.equal(claimed,1);
+  assert.equal(sent,2);
+  assert.equal(be.acked.get(RID),"host_accepted");
+});
+
+test("manual Codex report read before the first claim only acknowledges that report, even after restart", async () => {
+  const dir = tmp(), be = backend([busyRef]);
+  const a = route(dir, { authorizedFetch: be.fetchImpl });
+  await a.trackReview({ ...busyRef, ...liveCodex });
+  await a.onReportRead({ ...busyRef, ...liveCodex });
+  assert.equal(be.acked.size, 0, "no lease yet");
+  let launches = 0;
+  await runRelay({ dir, credKey: credOf(dir), fetchImpl: be.fetchImpl, once: true, queue: async () => { launches++; return "duplicate"; } });
+  assert.equal(launches, 0);
+  assert.equal(be.acked.get(RID), "read");
+  assert.deepEqual(route(dir).pendingCodex(liveCodex), []);
+});
+
+test("pre-claim reads cannot suppress another thread, box, credential or report", async () => {
+  for (const variation of ["thread", "box", "credential", "report"]) {
+    const dir = tmp(), be = backend([busyRef]);
+    await route(dir).trackReview({ ...busyRef, ...liveCodex });
+    const r = route(dir, variation === "credential" ? { env: { PARALLELSANDBOX_API_KEY: "other" } } : {});
+    const read = { ...busyRef, ...liveCodex };
+    if (variation === "thread") read.meta = { threadId: "01a0f429-b209-77a2-b784-000000000000" };
+    if (variation === "box") read.boxId = "box2";
+    if (variation === "report") read.reportId = "11111111-2222-3333-4444-555555555556";
+    await r.onReportRead(read);
+    let launches = 0;
+    await runRelay({ dir, credKey: credOf(dir), fetchImpl: be.fetchImpl, once: true, queue: async () => { launches++; return "original"; } });
+    assert.equal(launches, 1, variation);
+    assert.equal(be.acked.get(RID), "host_accepted", variation);
+  }
 });

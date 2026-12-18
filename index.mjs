@@ -2332,8 +2332,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
     }
     try {
       await claudeChannel?.onToolResult(name, args || {}, result);
-      if (feedbackRoute && name === "sandbox_report" && !result?.isError && args?.reportId) {
-        await feedbackRoute.onReportRead({boxId: args?.id, reportId: args.reportId}).catch((error) => log("feedback read:", error.message));
+      if (feedbackRoute && name === "sandbox_report" && !result?.isError && args?.reportId && !args.recordingId && args.at == null) {
+        await feedbackRoute.onReportRead({boxId: args?.id, reportId: args.reportId, clientName: server.getClientVersion?.()?.name, meta: req.params._meta}).catch((error) => log("feedback read:", error.message));
+      }
+      if (feedbackRoute && !result?.isError) {
+        const pending = feedbackRoute.pendingCodex({clientName: server.getClientVersion?.()?.name, meta: req.params._meta, exclude: name === "sandbox_report" ? args?.reportId : undefined});
+        if (pending.length) result.content = [...(result.content || []), ...pending.map(text => ({type: "text", text}))];
       }
       if (managedSession && name === "sandbox_report" && !result?.isError) {
         // Only the complete successful native tool result acknowledges this read.

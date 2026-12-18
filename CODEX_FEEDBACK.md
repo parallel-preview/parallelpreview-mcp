@@ -31,8 +31,15 @@ This is how it works, as observed with Codex Desktop 26.1201 (codex 0.174) and t
    `codex exec resume --cloud --json <thread id> <follow-up>`: the turn starts in Codex Cloud with the thread's own model,
    environment and permissions, and the ChatGPT app shows it in the conversation. The relay stops the command once Codex
    reports `turn.started`; the turn runs on in the cloud. While the thread runs a turn, Codex refuses another (`remote
-   thread already has an active turn`), and the relay sends the follow-up again on a later round, after that turn ended
-   (codex 0.178, 12/17).
+   thread already has an active turn`), and the relay keeps the report pending. During the current lease it retries after 5, 10, 20 and then
+   30 seconds, leaving a margin before expiry. If the thread calls ParallelPreview in the meantime, the
+   adapter includes a pointer to the pending report with its tool result. Only a matching Codex thread
+   and credential see the pointer. This does not count as reading the report. Reading it with
+   `sandbox_report` reconciles the pending delivery even if the launcher has not returned. A new lease
+   after a restart or expiry can continue a refused delivery. An ambiguous launch is never replayed.
+   If the same thread has already read the complete report before the first claim, the adapter
+   saves a scoped hash and timestamp. On claim the relay acknowledges that read without starting
+   another turn. Looking at a single recording frame does not mark a report as read.
 
 The relay keeps a journal per feedback: it is written before the queue command runs, and a queue attempt whose outcome
 is unknown is never repeated, so Codex never runs the same follow-up twice. The relay acknowledges the App receipt once
