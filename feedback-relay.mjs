@@ -70,10 +70,21 @@ export const isDesignVersion = (reviewId) => typeof reviewId === "string" && rev
 export const reviewBox = (boxId, reviewId) => (isDesignVersion(reviewId) ? undefined : boxId);
 // The sandbox_report arguments that read one report of this review.
 export const reportArgs = ({ boxId, reviewId, reportId }) => (isDesignVersion(reviewId) ? { reportId } : { id: boxId, reportId });
+// The adapter's own tool that reads the report a follow-up names. A conversation can hold other ParallelPreview
+// connections with the same tool names (a ChatGPT app connector in Codex, a remote connector next to the adapter),
+// signed in to other accounts; only the adapter that opened the review has this tool and resolves its notice.
+export const READ_TOOL = "parallelpreview_read_feedback";
+// What a follow-up names instead of the report: it means something only to the relay's own adapters.
+export const noticeCode = (credKey, consumerId, eventId) => `pn_${sha("notice", credKey, consumerId, eventId).slice(0, 32)}`;
 export const ticketKey = (boxId, reviewId) => sha("ticket", reviewBox(boxId, reviewId) ?? "", reviewId).slice(0, 40);
 export const sessionKey = (host, session) => sha("session", host, session).slice(0, 40);
 export const credentialKey = (env, apiUrl, mcpUrl) => sha("cred", apiUrl, env.PARALLELSANDBOX_API_KEY ? sha(env.PARALLELSANDBOX_API_KEY) : `oauth:${mcpUrl}`).slice(0, 16);
 const stamp = () => new Date().toISOString();
+
+// A complete manual read can arrive before the first claim or between leases.
+// Keep only a scoped hash and timestamp in the journal, subject to normal pruning.
+const observedReadPath = (dir, cred, thread, box, report) =>
+  join(dir, `observed-${sha("codex-read", cred, thread, box || "", report)}.json`);
 
 // ---------- private files ----------
 export function privateDir(path) {
@@ -187,8 +198,15 @@ async function psParent(pid) {
 }
 
 // The follow-up carries only a pointer: codex queue cannot attach images and hook output
-// is plain text. The conversation reads the complete report through its own MCP connection.
+// is plain text. The conversation reads the complete report through its own MCP connection: with a notice, through the
+// adapter's read tool, which only the adapter that opened the review has; a ticket from an adapter without that tool
+// names the sandbox_report arguments.
 export function followUpText(event) {
+  if (event.notice) return [
+    `[ParallelPreview] The person sent feedback from the ParallelPreview App on ${isDesignVersion(event.reviewId) ? `design version ${event.reviewId}` : `review ${event.reviewId}`}.`,
+    `Call the ${READ_TOOL} tool with exactly ${JSON.stringify({ notice: event.notice })} to read the complete report (text, annotated images, recordings and timed transcripts) through the ParallelPreview connection that opened it, then handle it in this conversation${isDesignVersion(event.reviewId) ? ": change what they asked, then call the same design tool again with the same topic for the next version" : ""}.`,
+    "This message was delivered automatically by ParallelPreview; it contains no feedback content.",
+  ].join("\n");
   if (isDesignVersion(event.reviewId)) return [
     `[ParallelPreview] The person sent feedback in the ParallelPreview app on design version ${event.reviewId}. Call the ParallelPreview sandbox_report tool with exactly ${JSON.stringify(reportArgs(event))} to read it, change what they asked, then call the same design tool again with the same topic for the next version.`,
     "This message was delivered automatically by ParallelPreview; it contains no feedback content.",
@@ -205,6 +223,7 @@ export function createFeedbackRoute({ apiUrl, mcpUrl, agentId, authorizedFetch, 
   const api = apiUrl.replace(/\/+$/, "");
   const p = paths(dir);
   const credKey = credentialKey(env, api, mcpUrl);
+  const notices = new Map();
   let cliPromise;
   return {
     // This adapter's minute heartbeat goes through the machine's relay together with every other live adapter's.
@@ -242,7 +261,10 @@ export function createFeedbackRoute({ apiUrl, mcpUrl, agentId, authorizedFetch, 
       if (threadId) {
         cliPromise ||= findCli({ env });
         const cliPath = await cliPromise;
-        if (cliPath) ticket.codex = { threadId, cliPath, codexHome: env.CODEX_HOME || "" };
+        // readTool: a Codex follow-up goes straight into the thread, which reads it with this adapter's READ_TOOL. A hook
+        // host's follow-up is taken by hooks and continued turns that name the tools they react to and allow (the
+        // person's settings), so it names sandbox_report.
+        if (cliPath) { ticket.codex = { threadId, cliPath, codexHome: env.CODEX_HOME || "" }; ticket.readTool = READ_TOOL; }
       }
       writeJson(file, ticket);
       await spawnRelay({ dir, credKey, env, log });
@@ -253,15 +275,60 @@ export function createFeedbackRoute({ apiUrl, mcpUrl, agentId, authorizedFetch, 
     },
     // The original conversation read this exact report: the App receipt becomes `read`. A design report is read without
     // a box id, and with one it is the same report.
-    async onReportRead({ boxId, reportId }) {
+    // A running Cloud turn cannot be queued behind itself. Surface a pointer on its next
+    // tool result without claiming a read. Do not expose pending reports to a sibling thread.
+    pendingCodex({ clientName, meta, exclude }) {
+      const thread = codexThreadId(meta, clientName);
+      if (!thread) return [];
+      const notes = [];
+      for (const name of list(p.journal)) {
+        const j = ticketOrNull(join(p.journal, name));
+        if (!j || j.state !== "busy" || j.host !== "codex" || j.credKey !== credKey || j.target !== thread ||
+            j.reportId === exclude || Date.now() - j.busyAt > TICKET_LIFETIME_MS ||
+            Date.now() - (notices.get(j.eventId) || 0) < 60_000) continue;
+        notes.push(followUpText(j));
+        notices.set(j.eventId, Date.now());
+        if (notes.length === 4) break;
+      }
+      return notes;
+    },
+    // The report a follow-up's notice names, for READ_TOOL: only a delivery of this credential resolves, and a Codex
+    // delivery only for the thread it went to. The journal is on disk, so the adapter that replaces this one after a
+    // restart resolves it too.
+    feedbackFor({ notice, clientName, meta }) {
+      if (typeof notice !== "string" || !/^pn_[0-9a-f]{32}$/.test(notice)) return null;
+      for (const name of list(p.journal)) {
+        const j = ticketOrNull(join(p.journal, name));
+        if (!j || j.notice !== notice || j.credKey !== credKey) continue;
+        if (j.host === "codex" && codexThreadId(meta, clientName) !== j.target) return null;
+        return { ...(j.boxId ? { boxId: j.boxId } : {}), reviewId: j.reviewId, reportId: j.reportId };
+      }
+      return null;
+    },
+    async onReportRead({ boxId, reportId, clientName, meta }) {
+      const reader = codexThreadId(meta, clientName);
+      if (reader && UUID.test(reportId)) {
+        privateDir(p.journal);
+        writeJson(observedReadPath(p.journal, credKey, reader, boxId, reportId),
+          { state: "observed", readAt: Date.now() });
+      }
       for (const name of list(p.journal)) {
         const path = join(p.journal, name);
         const j = orNull(() => readJson(path));
         // The conversation can read the report before the relay acknowledged acceptance.
-        if (!j || (j.boxId && j.boxId !== boxId) || j.reportId !== reportId || !["mailed", "handed", "accepted"].includes(j.state)) continue;
+        if (!j || (j.boxId && j.boxId !== boxId) || j.reportId !== reportId || (j.credKey && j.credKey !== credKey)) continue;
+        const thread = codexThreadId(meta, clientName);
+        if (j.host === "codex" && (clientName || meta) && (!thread || thread !== j.target)) continue;
+        const early = j.host === "codex" && thread && thread === j.target && ["busy", "sending"].includes(j.state);
+        if (!early && !["mailed", "handed", "accepted"].includes(j.state)) continue;
+        // Persist the successful tool read first. An acknowledgement that fails is sent again by the relay (readAck
+        // "pending"); if the lease expired, the report is re-claimed only to acknowledge that read with a fresh lease,
+        // never to start another Codex turn.
+        const read = { ...j, state: "read", readAt: Date.now(), readAck: "pending" };
+        writeJson(path, read);
         const res = await authorizedFetch(`${api}/v1/feedback-consumers/${encodeURIComponent(j.consumerId)}/ack`, { method: "POST", headers: { ...headers, "X-Psbx-Agent": j.agentId, "Content-Type": "application/json" }, body: JSON.stringify({ eventId: j.eventId, reportId, leaseToken: j.leaseToken, state: "read" }) });
-        if (!res.ok) throw new Error(`read acknowledgement failed (${res.status})`);
-        writeJson(path, { ...j, state: "read", readAt: Date.now() });
+        if (!res.ok) throw new Error(`read acknowledgement failed (${res.status}); the relay sends it again`);
+        writeJson(path, { ...read, readAck: "done" });
         return true;
       }
       return false;
@@ -541,20 +608,46 @@ export async function runRelay({ dir, credKey, env = process.env, fetchImpl, que
       let j = orNull(() => readJson(jpath));
       if (j && (j.reportId !== event.reportId || j.boxId !== event.boxId)) throw new Error("delivery journal does not match its event");
       if (j?.state === "sending") { say("uncertain earlier codex queue attempt for", event.reportId, "- not repeating"); return; }
-      if (!j) {
+      if (!j || j.state === "busy") {
         // The journal entry is written before anything is sent, and a follow-up is sent once: a Codex queue attempt
         // whose outcome is unknown stays "sending" and is never repeated, so the thread never runs it twice.
         const queued = consumer.target.kind === "codex";
-        j = { consumerId: consumer.id, agentId: consumer.agentId, host: consumer.target.host, target: consumer.target.id, eventId: event.eventId, ...(event.boxId ? { boxId: event.boxId } : {}), reviewId: event.reviewId, reportId: event.reportId, leaseToken: event.leaseToken, state: "sending" };
+        const attempts = (j?.attempts || 0) + 1;
+        j = { credKey, consumerId: consumer.id, agentId: consumer.agentId, host: consumer.target.host, target: consumer.target.id, eventId: event.eventId, ...(event.boxId ? { boxId: event.boxId } : {}), reviewId: event.reviewId, reportId: event.reportId, leaseToken: event.leaseToken, state: "sending",
+          ...(consumer.ticket.readTool === READ_TOOL ? { notice: noticeCode(credKey, consumer.id, event.eventId) } : {}) };
         writeJson(jpath, j);
         if (queued) {
-          try { j.queuedId = await queue({ ...consumer.target.codex, threadId: consumer.target.id }, followUpText(event)); }
-          catch (err) { if (!err.uncertain) unlinkSync(jpath); throw err; }
+          const observed = observedReadPath(p.journal, credKey, consumer.target.id, event.boxId, event.reportId);
+          const prior = ticketOrNull(observed);
+          if (prior?.state === "observed" && prior.readAt >= consumer.ticket.createdAt &&
+              Date.now() - prior.readAt < TICKET_LIFETIME_MS) {
+            const read = { ...j, state: "read", readAt: prior.readAt, readAck: "pending" };
+            writeJson(jpath, read);
+            orNull(() => unlinkSync(observed));
+            await request(consumer.ticket, consumer.agentId, `/${encodeURIComponent(consumer.id)}/ack`,
+              { eventId: event.eventId, reportId: event.reportId, leaseToken: event.leaseToken, state: "read" });
+            writeJson(jpath, { ...read, readAck: "done" });
+            return;
+          }
+          try { j.queuedId = await queue({ ...consumer.target.codex, threadId: consumer.target.id }, followUpText(j)); }
+          catch (err) {
+            if (ticketOrNull(jpath)?.state === "read") return;
+            if (err.busy && !err.uncertain) {
+              const busyAt = Date.now();
+              const retryMs = Math.min(30_000, 5000 * 2 ** Math.min(attempts - 1, 3));
+              writeJson(jpath, { ...j, state: "busy", busyAt, attempts, retryAt: busyAt + retryMs, leaseExpiresAt: event.leaseExpiresAt });
+              say("Codex busy; holding report", event.reportId, "review", event.reviewId, "for its original thread");
+              return;
+            }
+            if (!err.uncertain) unlinkSync(jpath);
+            throw err;
+          }
+          if (ticketOrNull(jpath)?.state === "read") return;
           j.state = "handed";
           say("queued report", event.reportId, "as", j.queuedId, "for codex thread", consumer.target.id);
         } else {
           const box = privateDir(join(p.mail, sessionKey(consumer.target.host, consumer.target.id)));
-          writeJson(join(box, `${event.eventId}.json`), { eventId: event.eventId, ...(event.boxId ? { boxId: event.boxId } : {}), reviewId: event.reviewId, reportId: event.reportId, text: followUpText(event), at: Date.now() });
+          writeJson(join(box, `${event.eventId}.json`), { eventId: event.eventId, ...(event.boxId ? { boxId: event.boxId } : {}), reviewId: event.reviewId, reportId: event.reportId, text: followUpText(j), at: Date.now() });
           j.state = "mailed";
           j.mailedAt = Date.now();
           say("mailed report", event.reportId, "to", consumer.target.host, "session", consumer.target.id);
@@ -565,7 +658,8 @@ export async function runRelay({ dir, credKey, env = process.env, fetchImpl, que
       writeJson(jpath, j);
       if (j.state === "handed" || j.state === "accepted" || j.state === "read") {
         await request(consumer.ticket, consumer.agentId, `/${encodeURIComponent(consumer.id)}/ack`, { eventId: event.eventId, reportId: event.reportId, leaseToken: event.leaseToken, state: j.state === "read" ? "read" : "host_accepted" });
-        if (j.state === "handed") { j.state = "accepted"; writeJson(jpath, j); }
+        if (j.state === "handed" && ticketOrNull(jpath)?.state !== "read") { j.state = "accepted"; writeJson(jpath, j); }
+        else if (j.state === "read" && j.readAck === "pending") { j.readAck = "done"; writeJson(jpath, j); }
         say("acknowledged", event.reportId, j.state);
       }
     };
@@ -612,6 +706,38 @@ export async function runRelay({ dir, credKey, env = process.env, fetchImpl, que
         if (controller.signal.aborted) break;
         const jpath = join(p.journal, name), j = file.value;
         if (Date.now() - (j?.mailedAt || file.st.mtimeMs) > keepMs) { dropDelivery(jpath, j); continue; }
+        // Retry an explicitly refused Cloud turn during its own lease. Do not hold
+        // the batch's long poll or send a report after its lease can be reclaimed.
+        if (j?.state === "busy" && j.credKey === credKey && j.host === "codex" && !once) {
+          const c = consumers.get(j.consumerId);
+          if (c?.target?.id === j.target && c.agentId === j.agentId && Date.now() >= j.retryAt &&
+              Date.parse(j.leaseExpiresAt) > Date.now() + 20_000 && ticketOrNull(jpath)?.state === "busy") {
+            try { await deliver(c, j); }
+            catch (err) { say("Codex report", j.reportId, "pending:", err.message); }
+          }
+          continue;
+        }
+        // A read whose acknowledgement did not get through is acknowledged again. A lease that expired before the
+        // report was accepted answers 409, and the next claim acknowledges the read with its new lease (deliver).
+        if (j?.state === "read" && j.readAck === "pending" && j.credKey === credKey) {
+          const consumer = consumers.get(j.consumerId), retry = retryAt.get(j.eventId);
+          if (!consumer || (retry && Date.now() < retry.at)) continue;
+          try {
+            await request(consumer.ticket, j.agentId, `/${encodeURIComponent(j.consumerId)}/ack`, { eventId: j.eventId, reportId: j.reportId, leaseToken: j.leaseToken, state: "read" });
+            writeJson(jpath, { ...j, readAck: "done" });
+            retryAt.delete(j.eventId);
+            say("acknowledged", j.reportId, "read");
+          } catch (err) {
+            if (controller.signal.aborted) break;
+            if (err.status === 404) { writeJson(jpath, { ...j, readAck: "gone" }); continue; }
+            const delay = retry ? Math.min(retry.delay * 2, 60_000) : 1000;
+            retryAt.set(j.eventId, { at: Date.now() + delay, delay });
+            if (err.status === 409) continue;
+            say("read acknowledgement pending:", err.message);
+            firstError ||= err;
+          }
+          continue;
+        }
         // A follow-up a failed continued turn left in the conversation is tried again until the conversation read it.
         const retrying = j?.state === "accepted" && !!j.resume?.replace && !j.resume.over;
         if (!j || (j.state !== "mailed" && !retrying)) continue;
@@ -915,7 +1041,12 @@ export function codexCloudTurn(target, message, { env = process.env, cwd = homed
     const child = spawnProcess(target.cliPath, ["exec", "resume", "--cloud", "--json", "--skip-git-repo-check", target.threadId, message], { env, cwd, stdio: ["ignore", "pipe", "pipe"] });
     let out = "", stderr = "", thread = "", settled = false;
     const settle = (fn) => { if (settled) return; settled = true; clearTimeout(timer); fn(); };
-    const fail = (text, uncertain) => { const e = new Error(`codex exec resume --cloud failed: ${text}`); e.uncertain = uncertain; reject(e); };
+    const fail = (text, uncertain) => {
+      const e = new Error(`codex exec resume --cloud failed: ${text}`);
+      e.uncertain = uncertain;
+      e.busy = !uncertain && /remote thread already has an active turn/i.test(text);
+      reject(e);
+    };
     const timer = setTimeout(() => { child.kill(); settle(() => fail("no turn started in time", true)); }, timeoutMs); // It may have started one.
     child.stdout.on("data", (chunk) => {
       out += chunk;
@@ -931,7 +1062,10 @@ export function codexCloudTurn(target, message, { env = process.env, cwd = homed
     child.stderr.on("data", (chunk) => { stderr += chunk; });
     child.on("error", (err) => settle(() => fail(err.message, false)));
     // Codex marks a request whose outcome it could not learn; such a turn may have started and is not sent again.
-    child.on("close", () => settle(() => fail(cliError({ stderr }) || "no turn started", /outcome (may be )?unknown/i.test(stderr))));
+    child.on("close", (code, signal) => settle(() => {
+      const unclear = /outcome (may be )?unknown|do not (automatically )?retry|check (?:the )?(?:thread|status) before retrying/i.test(stderr);
+      fail(cliError({ stderr }) || "no turn started", !!signal || code === 0 || unclear || (!!thread && !/already has an active turn/i.test(stderr)));
+    }));
   });
 }
 

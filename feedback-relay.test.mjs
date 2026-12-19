@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { attachReview, attachSiblings, codexCloudTurn, codexQueue, codexThreadId, createFeedbackRoute, credentialKey, desktopCodex, followUpText, hostCodexCli, mailFor, paths, presenceFile, PRESENCE_STALE_MS, readJson, relayFeaturesFile, runRelay, sessionKey, sleep, spawnDetachedRelay, takeMail, TICKET_LIFETIME_MS, ticketKey, VERSION, versionBelow, waiterPidFile, waiterRunning, writeJson } from "./feedback-relay.mjs";
+import { READ_TOOL, attachReview, attachSiblings, codexCloudTurn, codexQueue, codexThreadId, createFeedbackRoute, credentialKey, desktopCodex, followUpText, hostCodexCli, mailFor, paths, presenceFile, PRESENCE_STALE_MS, readJson, relayFeaturesFile, runRelay, sessionKey, sleep, spawnDetachedRelay, takeMail, TICKET_LIFETIME_MS, ticketKey, VERSION, versionBelow, waiterPidFile, waiterRunning, writeJson } from "./feedback-relay.mjs";
 import { desktopConversation, foregroundHookArgs, hookInput, hostAncestors, hostGone, hostRunsHookInForeground, isClaudeCodeHook, reviewAwaitsPerson, reviewFromResult, runHook } from "./feedback-hook.mjs";
 import { hooksInstalled, hostConfig, hostFromClient, install, installNote, mergeHooks, reviewInstallNote, selfCommand, setupInstructions } from "./feedback-install.mjs";
 
@@ -165,7 +165,7 @@ test("Codex Cloud turn: delivered once the turn started, stopped there; a busy t
   assert.ok(Date.now() - started < 10_000, "the command is stopped once the turn started, not when the turn ends");
   assert.deepEqual(calls(), [["exec", "resume", "--cloud", "--json", "--skip-git-repo-check", T, "follow-up"]]);
   await sleep(200);
-  await assert.rejects(codexCloudTurn({ cliPath, threadId: T }, "follow-up", { env: { ...env, CLOUD: "busy" }, cwd: dir }), (err) => /already has an active turn/.test(err.message) && err.uncertain === false && !/Reading additional input/.test(err.message));
+  await assert.rejects(codexCloudTurn({ cliPath, threadId: T }, "follow-up", { env: { ...env, CLOUD: "busy" }, cwd: dir }), (err) => /already has an active turn/.test(err.message) && err.busy === true && err.uncertain === false && !/Reading additional input/.test(err.message));
   await assert.rejects(codexCloudTurn({ cliPath, threadId: T }, "follow-up", { env: { ...env, CLOUD: "unknown" }, cwd: dir }), (err) => err.uncertain === true);
   await assert.rejects(codexCloudTurn({ cliPath, threadId: T }, "follow-up", { env: { ...env, CLOUD: "other" }, cwd: dir }), (err) => /turn started in thread 00000000/.test(err.message) && err.uncertain === true);
   await assert.rejects(codexCloudTurn({ cliPath, threadId: T }, "follow-up", { env: { ...env, CLOUD: "start" }, cwd: dir, timeoutMs: 1, spawnProcess: () => { const { EventEmitter } = process.getBuiltinModule("events"); const c = new EventEmitter(); c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.kill = () => {}; return c; } }), (err) => err.uncertain === true, "a turn that may have started without Codex saying so is never sent twice");
@@ -209,12 +209,29 @@ test("Codex review: ticket names the thread, relay queues one follow-up and ackn
   assert.equal(queued.length, 1);
   assert.equal(queued[0].t.threadId, T);
   assert.equal(queued[0].t.cliPath, "/abs/codex");
-  assert.match(queued[0].msg, /exactly \{"id":"box1","reportId":"11111111-2222-3333-4444-555555555555"\}/);
+  // The follow-up names only a notice for the adapter's read tool: a same-named sandbox_report on another connection
+  // of the thread has nothing to read it with.
+  const notice = queued[0].msg.match(/\{"notice":"(pn_[0-9a-f]{32})"\}/)?.[1];
+  assert.ok(notice && queued[0].msg.includes(`Call the ${READ_TOOL} tool`), queued[0].msg);
+  assert.equal(queued[0].msg.includes(RID) || queued[0].msg.includes("box1") || queued[0].msg.includes("sandbox_report"), false);
+  assert.deepEqual(route(dir).feedbackFor({ notice, clientName: "codex-mcp-client", meta: { threadId: T } }), { boxId: "box1", reviewId: "rev1", reportId: RID });
   assert.equal(be.bound.get("rev1").slice(0, 3), "fr_");
   assert.equal(be.calls[0].body.host, "codex");
   assert.equal(be.acked.get(RID), "host_accepted");
   // Every call is made as the conversation's own agent; the one claim for the machine names it per consumer.
   assert.ok(be.calls.every((c) => c.agent === "agentA" || (c.path === "/v1/feedback-consumers/claim" && c.agent === undefined && c.body.consumers.every((x) => x.agentId === "agentA"))));
+});
+
+test("a Codex ticket from an adapter without the read tool keeps the sandbox_report pointer", async () => {
+  const dir = tmp();
+  await route(dir).trackReview({ boxId: "box1", reviewId: "rev1", clientName: "codex-mcp-client", meta: { threadId: T } });
+  const file = join(paths(dir).tickets, `${ticketKey("box1", "rev1")}.json`), { readTool, ...earlier } = readJson(file);
+  assert.equal(readTool, READ_TOOL);
+  writeFileSync(file, JSON.stringify(earlier));
+  const be = backend([{ boxId: "box1", reviewId: "rev1", reportId: RID }]), queued = [];
+  await runRelay({ dir, credKey: credOf(dir), fetchImpl: be.fetchImpl, once: true, queue: async (t, msg) => { queued.push(msg); return "q1"; } });
+  assert.match(queued[0], /sandbox_report tool with exactly \{"id":"box1","reportId":"11111111-2222-3333-4444-555555555555"\}/);
+  assert.equal(queued[0].includes(READ_TOOL), false);
 });
 
 test("hook host: nothing is registered until the conversation's hook attaches", async () => {
@@ -285,6 +302,26 @@ test("reading the exact report acknowledges read with the consumer owner", async
   assert.equal(await reader.onReportRead({ boxId: "box1", reportId: RID }), true);
   assert.deepEqual([acks[0].body.state, acks[0].agent], ["read", "agentA"]);
   assert.equal(await reader.onReportRead({ boxId: "box1", reportId: RID }), false);
+});
+
+test("a read whose acknowledgement failed is kept and acknowledged again by the relay", async () => {
+  const dir = tmp();
+  await route(dir).trackReview({ boxId: "box1", reviewId: "rev1", clientName: "codex-mcp-client", meta: { threadId: T } });
+  const be = backend([{ boxId: "box1", reviewId: "rev1", reportId: RID }]);
+  const opts = { dir, credKey: credOf(dir), fetchImpl: be.fetchImpl, once: true, print: () => {} };
+  await runRelay({ ...opts, queue: async () => "q" });
+  assert.equal(be.acked.get(RID), "host_accepted");
+  const down = route(dir, { authorizedFetch: async () => json(503, { error: "unavailable" }) });
+  await assert.rejects(down.onReportRead({ boxId: "box1", reportId: RID, clientName: "codex-mcp-client", meta: { threadId: T } }), /relay sends it again/);
+  const journal = () => readdirSync(paths(dir).journal).filter((n) => !n.startsWith("observed-")).map((n) => readJson(join(paths(dir).journal, n)))[0];
+  assert.deepEqual([journal().state, journal().readAck], ["read", "pending"]);
+  assert.equal(be.acked.get(RID), "host_accepted");
+  await runRelay({ ...opts, queue: async () => assert.fail("a read report is never queued again") });
+  assert.equal(be.acked.get(RID), "read");
+  assert.equal(journal().readAck, "done");
+  const before = be.calls.length;
+  await runRelay({ ...opts, queue: async () => assert.fail("a read report is never queued again") });
+  assert.equal(be.calls.filter((c, i) => i >= before && c.path.endsWith("/ack")).length, 0, "acknowledged once");
 });
 
 test("a report read before the relay acknowledged acceptance still becomes read", async () => {
@@ -426,7 +463,7 @@ test("Codex: an earlier release's hook does nothing, and the relay queues the fo
   const queued = [];
   await runRelay({ dir, credKey: credOf(dir, "box1", "rev123"), fetchImpl: be.fetchImpl, once: true, queue: async (t, msg) => { queued.push({ t, msg }); return "q1"; } });
   assert.equal(queued.length, 1);
-  assert.match(queued[0].msg, /sandbox_report tool with exactly \{"id":"box1","reportId":"11111111-2222-3333-4444-555555555555"\}/);
+  assert.match(queued[0].msg, new RegExp(`${READ_TOOL} tool with exactly \\{"notice":"pn_[0-9a-f]{32}"\\}`));
   assert.equal(be.calls[0].body.host, "codex");
   assert.equal(mailFor({ dir, host: "codex", session: T }).length, 0);
   assert.equal(be.acked.get(RID), "host_accepted");
@@ -794,9 +831,10 @@ test("a design report read with a box id is the same report; a review card's rep
   const be = backend([{ designId: "dsg_abc", reviewId: "dsn_abc123", reportId: RID }, { boxId: "box1", reviewId: "rev1", reportId: RID2 }]);
   const queued = [];
   for (let i = 0; i < 2; i++) await runRelay({ dir, credKey: credOf(dir, "box1", "rev1"), fetchImpl: be.fetchImpl, once: true, print: () => {}, queue: async (t, msg) => { queued.push(msg); return `q${queued.length}`; } });
-  assert.ok(queued.some((m) => m.includes(`exactly {"reportId":"${RID}"}`)), "the design follow-up reads without a box");
-  assert.ok(queued.some((m) => m.includes(`exactly {"id":"box1","reportId":"${RID2}"}`)), "the review follow-up still reads with its box");
-  const reader = route(dir);
+  const reader = route(dir), resolved = queued.map((m) => reader.feedbackFor({ notice: m.match(/"notice":"(pn_[0-9a-f]{32})"/)?.[1], clientName: "codex-mcp-client", meta: { threadId: T } }));
+  assert.ok(resolved.some((r) => r?.reportId === RID && !("boxId" in r)), "the design follow-up reads without a box");
+  assert.ok(resolved.some((r) => r?.reportId === RID2 && r.boxId === "box1"), "the review follow-up still reads with its box");
+  assert.ok(queued.some((m) => m.includes("on design version dsn_abc123") && m.includes("same design tool again with the same topic")));
   assert.equal(await reader.onReportRead({ boxId: "box-anything", reportId: RID }), true);
   assert.equal(await reader.onReportRead({ reportId: RID2 }), false);
   assert.equal(await reader.onReportRead({ boxId: "box1", reportId: RID2 }), true);
@@ -1200,4 +1238,151 @@ test("an adapter hands its heartbeat only to a relay that sends it", async () =>
   writeJson(relayFeaturesFile(dir, credFor()), { pid: 999, presence: true });
   assert.equal(await running.trackPresence({ client: "" }), false, "the features file of a relay that is gone");
   assert.equal(readJson(presenceFile(dir, "agentA")).pid, process.pid);
+});
+
+const liveCodex = { clientName: "codex-mcp-client", meta: { threadId: T } };
+const busyRef = { boxId: "box1", reviewId: "rev1", reportId: RID };
+const refuseActive = async () => { throw Object.assign(new Error("remote thread already has an active turn"), { busy: true, uncertain: false }); };
+// The follow-up of the one delivery in this state directory, with its notice.
+const deliveryText = (dir) => followUpText(readdirSync(paths(dir).journal).filter((n) => !n.startsWith("observed-")).map((n) => readJson(join(paths(dir).journal, n)))[0]);
+
+test("busy Cloud report survives a relay restart; only this thread gets the pointer and can acknowledge reading", async () => {
+  const dir = tmp(), be = backend([busyRef]);
+  const a = route(dir, { authorizedFetch: be.fetchImpl });
+  await a.trackReview({ ...busyRef, ...liveCodex });
+  const opts = { dir, credKey: credOf(dir), fetchImpl: be.fetchImpl, once: true };
+  await runRelay({ ...opts, queue: refuseActive });
+  assert.equal(be.acked.size, 0);
+  const other = { ...liveCodex, meta: { threadId: "01a0f429-b209-77a2-b784-000000000000" } };
+  assert.deepEqual(a.pendingCodex(other), []);
+  assert.deepEqual(route(dir, {env:{PARALLELSANDBOX_API_KEY:"other"}}).pendingCodex(liveCodex), []);
+  assert.equal(await a.onReportRead({ ...busyRef, ...other }), false);
+  assert.deepEqual(a.pendingCodex({ ...liveCodex, exclude: RID }), []);
+  assert.deepEqual(a.pendingCodex(liveCodex), [deliveryText(dir)]);
+  assert.match(deliveryText(dir), /"notice":"pn_[0-9a-f]{32}"/);
+  assert.deepEqual(a.pendingCodex(liveCodex), []);
+  assert.equal(be.acked.size, 0);
+  assert.equal(await a.onReportRead({ ...busyRef, ...liveCodex }), true);
+  assert.equal(be.acked.get(RID), "read");
+  await runRelay({ ...opts, queue: async () => assert.fail("read report requeued") });
+  assert.deepEqual(route(dir).pendingCodex(liveCodex), []);
+});
+
+test("busy Cloud report retries once when idle; no premature host acceptance", async () => {
+  const dir = tmp(), be = backend([busyRef]);
+  await route(dir).trackReview({ ...busyRef, ...liveCodex });
+  const opts = { dir, credKey: credOf(dir), fetchImpl: be.fetchImpl, once: true };
+  await runRelay({ ...opts, queue: refuseActive });
+  assert.equal(be.acked.size, 0);
+  let calls = 0;
+  const queue = async (target, msg) => { calls++; assert.equal(target.threadId, T); assert.equal(msg, deliveryText(dir)); return "ok"; };
+  await runRelay({ ...opts, queue });
+  await runRelay({ ...opts, queue });
+  assert.equal(calls, 1);
+  assert.equal(be.acked.get(RID), "host_accepted");
+});
+
+test("uncertain Cloud delivery is never replayed and a verified read on the exact thread reconciles it", async () => {
+  const dir = tmp(), be = backend([busyRef]);
+  const a = route(dir, { authorizedFetch: be.fetchImpl });
+  await a.trackReview({ ...busyRef, ...liveCodex });
+  const opts = { dir, credKey: credOf(dir), fetchImpl: be.fetchImpl, once: true };
+  await assert.rejects(runRelay({ ...opts, queue: async () => {throw Object.assign(new Error("unknown"),{uncertain:true});} }));
+  await runRelay({ ...opts, queue: async () => assert.fail("duplicate") });
+  assert.equal(await a.onReportRead(busyRef), false);
+  assert.equal(await a.onReportRead({ ...busyRef, ...liveCodex }), true);
+  assert.equal(be.acked.get(RID), "read");
+});
+
+test("a real read arriving while a Cloud launch is pending wins over the subsequent busy result", async () => {
+  const dir = tmp(), be = backend([busyRef]);
+  const a = route(dir, { authorizedFetch: be.fetchImpl });
+  await a.trackReview({ ...busyRef, ...liveCodex });
+  await runRelay({dir,credKey:credOf(dir),fetchImpl:be.fetchImpl,once:true,queue:async () => {
+    assert.equal(await a.onReportRead({ ...busyRef, ...liveCodex }), true);
+    await refuseActive();
+  }});
+  assert.equal(be.acked.get(RID),"read");
+  assert.deepEqual(a.pendingCodex(liveCodex), []);
+});
+
+test("a busy Cloud turn clears before the 120-second lease ends without a second server delivery", async () => {
+  const dir = tmp(), be = backend([busyRef]), ac = new AbortController();
+  await route(dir).trackReview({ ...busyRef, ...liveCodex });
+  let sent = 0, claimed = 0;
+  const fetchImpl = async (url, init) => {
+    if (url.endsWith("/claim")) {
+      if (!JSON.parse(init.body).consumers?.length || claimed) {
+        await sleep(80, init.signal);
+        return json(200, {events:[], gone:[]});
+      }
+      const response = await be.fetchImpl(url, init);
+      const body = await response.json();
+      for (const event of body.events) {
+        claimed++;
+        event.leaseExpiresAt = new Date(Date.now()+120000).toISOString();
+      }
+      return json(200,body);
+    }
+    const response = await be.fetchImpl(url,init);
+    if (url.endsWith("/ack")) setImmediate(() => ac.abort());
+    return response;
+  };
+  const timer = setTimeout(() => ac.abort(), 12000);
+  try {
+    await runRelay({ dir, credKey:credOf(dir), fetchImpl, signal:ac.signal, scanMs:40, queue:async target=>{
+      assert.equal(target.threadId,T);
+      if (++sent === 1) return refuseActive();
+      assert.equal(be.acked.size,0);
+      return "queued-in-original-thread";
+    }});
+  } finally { clearTimeout(timer); }
+  assert.equal(claimed,1);
+  assert.equal(sent,2);
+  assert.equal(be.acked.get(RID),"host_accepted");
+});
+
+test("thirteen refusals in a row while the thread runs a turn start its next turn once it is idle", async () => {
+  const dir = tmp(), be = backend([busyRef]);
+  await route(dir).trackReview({ ...busyRef, ...liveCodex });
+  const opts = { dir, credKey: credOf(dir), fetchImpl: be.fetchImpl, once: true, print: () => {} };
+  const messages = [];
+  for (let i = 0; i < 13; i++) await runRelay({ ...opts, queue: async (t, msg) => { messages.push(msg); return refuseActive(); } });
+  assert.equal(be.acked.size, 0, "a refused turn is not accepted");
+  let started = 0;
+  for (let i = 0; i < 3; i++) await runRelay({ ...opts, queue: async (t, msg) => { messages.push(msg); started++; return "turn"; } });
+  assert.equal(started, 1);
+  assert.equal(messages.length, 14);
+  assert.equal(new Set(messages).size, 1, "every attempt carries the same follow-up and notice");
+  assert.equal(be.acked.get(RID), "host_accepted");
+});
+
+test("manual Codex report read before the first claim only acknowledges that report, even after restart", async () => {
+  const dir = tmp(), be = backend([busyRef]);
+  const a = route(dir, { authorizedFetch: be.fetchImpl });
+  await a.trackReview({ ...busyRef, ...liveCodex });
+  await a.onReportRead({ ...busyRef, ...liveCodex });
+  assert.equal(be.acked.size, 0, "no lease yet");
+  let launches = 0;
+  await runRelay({ dir, credKey: credOf(dir), fetchImpl: be.fetchImpl, once: true, queue: async () => { launches++; return "duplicate"; } });
+  assert.equal(launches, 0);
+  assert.equal(be.acked.get(RID), "read");
+  assert.deepEqual(route(dir).pendingCodex(liveCodex), []);
+});
+
+test("pre-claim reads cannot suppress another thread, box, credential or report", async () => {
+  for (const variation of ["thread", "box", "credential", "report"]) {
+    const dir = tmp(), be = backend([busyRef]);
+    await route(dir).trackReview({ ...busyRef, ...liveCodex });
+    const r = route(dir, variation === "credential" ? { env: { PARALLELSANDBOX_API_KEY: "other" } } : {});
+    const read = { ...busyRef, ...liveCodex };
+    if (variation === "thread") read.meta = { threadId: "01a0f429-b209-77a2-b784-000000000000" };
+    if (variation === "box") read.boxId = "box2";
+    if (variation === "report") read.reportId = "11111111-2222-3333-4444-555555555556";
+    await r.onReportRead(read);
+    let launches = 0;
+    await runRelay({ dir, credKey: credOf(dir), fetchImpl: be.fetchImpl, once: true, queue: async () => { launches++; return "original"; } });
+    assert.equal(launches, 1, variation);
+    assert.equal(be.acked.get(RID), "host_accepted", variation);
+  }
 });

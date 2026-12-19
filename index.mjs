@@ -19,7 +19,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { clientDisplayName, LoginRequired, OAuthSession } from "./oauth.mjs";
 import { createClaudeChannel, CLAUDE_CHANNEL_CAPABILITIES, CLAUDE_CHANNEL_INSTRUCTIONS } from "./claude-channel.mjs";
-import { createFeedbackRoute, isDesignVersion, reviewBox, VERSION } from "./feedback-relay.mjs";
+import { createFeedbackRoute, isDesignVersion, READ_TOOL, reportArgs, reviewBox, VERSION } from "./feedback-relay.mjs";
 import { reviewInstallNote, setupInstructions } from "./feedback-install.mjs";
 import { upgradeService } from "./feedback-service.mjs";
 import { sessionBridge } from "./session-bridge.mjs";
@@ -1934,6 +1934,9 @@ const feedbackRoute = connect && !managedSession && !feedbackHost ? createFeedba
 }) : null;
 // Directory review (Claude, OpenAI) wants a title and all three hints on every tool: sign-in changes only this adapter's own token store.
 const connectTool = { name: "parallelpreview_connect", description: "Start ParallelPreview sign-in, or report its status. While sign-in is pending the result has a link for the person to sign in and allow their AI tool; once they finish, the next call completes the connection.", inputSchema: { type: "object", properties: {} }, annotations: { title: "Connect ParallelPreview", readOnlyHint: false, destructiveHint: false, openWorldHint: false } };
+// Reads the report a ParallelPreview follow-up names by its notice, through this adapter's own connection, the same
+// read and receipt as sandbox_report (and the same hints).
+const readFeedbackTool = { name: READ_TOOL, description: "Read the complete report (text, annotated images, recordings and timed transcripts) that a ParallelPreview follow-up message names, by the notice in that message. Only the ParallelPreview connection that opened the review resolves the notice; the read is the same as sandbox_report's and marks the report read in the App.", inputSchema: { type: "object", properties: { notice: { type: "string", description: "The notice from the follow-up message, exactly as given (pn_…)." } }, required: ["notice"] }, annotations: { title: "Read ParallelPreview feedback", readOnlyHint: true, destructiveHint: false, openWorldHint: false } };
 // What the instructions say while not connected: the tools are listed, and how a call gets through.
 function notConnectedInstructions() {
   if (oauth && !oauth.hasTokens()) return "ParallelPreview is not signed in on this computer yet. Its tools are listed; the first call returns a sign-in link for the person (parallelpreview_connect returns it too). After they sign in, call the tool again: this conversation keeps working with them.";
@@ -2006,7 +2009,7 @@ server.oninitialized = () => {
 server.setRequestHandler(ListToolsRequestSchema, async () => {
   // Native activation can arrive before ParallelPreview OAuth finishes. Its
   // local ready tool must already be discoverable to answer that exact nonce.
-  const localTools = [...(oauth ? [connectTool] : []), ...(claudeChannel?.readyToolDefs || [])];
+  const localTools = [...(oauth ? [connectTool] : []), ...(feedbackRoute ? [readFeedbackTool] : []), ...(claudeChannel?.readyToolDefs || [])];
   if (connected) {
     try {
       const { tools } = await remote.listTools();
@@ -2256,7 +2259,7 @@ function networkFailure(err) {
 
 server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
   tellRemoteWhoIsCalling();
-  const { name, arguments: args } = req.params;
+  let { name, arguments: args } = req.params;
   if (claudeChannel?.handlesTool(name)) return await claudeChannel.handleTool(name, args || {});
   if (oauth && name === "parallelpreview_connect") {
     const waiting = await awaitConnection(name);
@@ -2264,6 +2267,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
   }
   const waiting = await awaitConnection(name);
   if (waiting) return textResult(waiting, true);
+  // A follow-up's notice is this adapter's sandbox_report of the report it names: the same call, read and receipt.
+  if (feedbackRoute && name === READ_TOOL) {
+    const report = feedbackRoute.feedbackFor({notice: args?.notice, clientName: server.getClientVersion?.()?.name, meta: req.params._meta});
+    if (!report) return textResult(`${READ_TOOL}: this notice is not one this ParallelPreview connection delivered to this conversation. Pass the notice exactly as the follow-up message gave it, in the conversation that received it.`, true);
+    name = "sandbox_report";
+    args = reportArgs(report);
+  }
   startPresence();
   try {
     if (name === "sandbox_sync" || name === "sandbox_pull") {
@@ -2321,7 +2331,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
             const automatic = route.automatic === true || (route.automatic && !missing);
             // A reviewId resumed from another conversation (or after this adapter restarted) keeps its original route.
             result.content = [...(result.content || []), {type: "text", text: route.reason === "opened_by_another_agent" ? route.note : automatic
-              ? "App feedback for this review returns to this same conversation as a follow-up message. You may finish your turn; the follow-up tells you which report to read with sandbox_report."
+              ? "App feedback for this review returns to this same conversation as a follow-up message. You may finish your turn; the follow-up names the report and how to read it."
               : missing || "Automatic delivery to this conversation is not available; read a submitted report with sandbox_report."}];
           }
         } catch (err) {
@@ -2332,8 +2342,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
     }
     try {
       await claudeChannel?.onToolResult(name, args || {}, result);
-      if (feedbackRoute && name === "sandbox_report" && !result?.isError && args?.reportId) {
-        await feedbackRoute.onReportRead({boxId: args?.id, reportId: args.reportId}).catch((error) => log("feedback read:", error.message));
+      if (feedbackRoute && name === "sandbox_report" && !result?.isError && args?.reportId && !args.recordingId && args.at == null) {
+        await feedbackRoute.onReportRead({boxId: args?.id, reportId: args.reportId, clientName: server.getClientVersion?.()?.name, meta: req.params._meta}).catch((error) => log("feedback read:", error.message));
+      }
+      if (feedbackRoute && !result?.isError) {
+        const pending = feedbackRoute.pendingCodex({clientName: server.getClientVersion?.()?.name, meta: req.params._meta, exclude: name === "sandbox_report" ? args?.reportId : undefined});
+        if (pending.length) result.content = [...(result.content || []), ...pending.map(text => ({type: "text", text}))];
       }
       if (managedSession && name === "sandbox_report" && !result?.isError) {
         // Only the complete successful native tool result acknowledges this read.

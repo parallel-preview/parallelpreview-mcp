@@ -70,7 +70,10 @@ ChatGPT and claude.ai connect to `https://mcp.parallelpreview.com/mcp` directly 
 connector) and bring the person's feedback back with the card they show in the conversation. Claude Code, Codex, Cursor
 and Gemini CLI need this package for that: connected straight to the URL they show no card, so feedback reaches the
 conversation only while the AI waits for it, and `sandbox_sync` and `sandbox_pull` return an error because they read and
-write files on your machine. `install <client>` puts the adapter in place of such a connection.
+write files on your machine. `install <client>` puts the adapter in place of such a connection, under the same server
+name: only how the client reaches the server changes (the URL, token and headers), and your own settings for that server
+(enabled or disabled tools, per-tool approvals, trust) stay. A Codex `enabled_tools` list for it needs
+`parallelpreview_read_feedback` too, the tool Codex follow-ups read their report with.
 
 ## Environment
 
@@ -212,8 +215,10 @@ and that conversation, not to a box: `sandbox_draft` needs no box `id`, and its 
 The adapter writes a ticket (review, its box for a `sandbox_review` card, and the adapter's own agent id, no credentials) and starts one small local
 relay per account. The relay registers a feedback consumer for that conversation, claims submitted reports (one long
 poll for all of the machine's conversations, `/v1/feedback-consumers/claim`; an older server gets one per conversation) and hands
-the conversation a short follow-up telling it which report to read with `sandbox_report`; that read marks the App
-receipt read. Each host only differs in how the follow-up enters the conversation:
+the conversation a short follow-up telling it which report to read: with `sandbox_report`, and in Codex with a notice for
+the adapter's own `parallelpreview_read_feedback` tool, which reads that report through the connection that opened the
+review (the ChatGPT app's ParallelPreview connector in the same thread, possibly signed in to another account, does not
+have it). That read marks the App receipt read. Each host only differs in how the follow-up enters the conversation:
 
 | Host | Set up | While the conversation runs | When it is not running |
 |---|---|---|---|

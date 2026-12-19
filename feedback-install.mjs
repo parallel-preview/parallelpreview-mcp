@@ -107,11 +107,11 @@ const mcpFile = (host, opts = {}) => {
 // Codex keeps each server in a [mcp_servers.<name>] table, with sub-tables such as [mcp_servers.<name>.env]: the
 // sections of config.toml, each with the server it belongs to.
 function codexSections(text) {
-  const sections = [{ server: "", main: false, lines: [] }];
+  const sections = [{ server: "", main: false, sub: "", lines: [] }];
   for (const line of text.split("\n")) {
     if (/^\s*\[/.test(line)) {
       const m = line.match(/^\s*\[\s*mcp_servers\.(?:"([^"]+)"|([A-Za-z0-9_-]+))\s*(\.[^\]]*)?\]/);
-      sections.push({ server: m ? m[1] || m[2] : "", main: !!m && !m[3], lines: [] });
+      sections.push({ server: m ? m[1] || m[2] : "", main: !!m && !m[3], sub: m?.[3] ? m[3].slice(1).trim() : "", lines: [] });
     }
     sections.at(-1).lines.push(line);
   }
@@ -158,29 +158,69 @@ function writeFileKeepingBackup(file, text) {
 
 const tomlString = (s) => JSON.stringify(String(s));
 
+// A connection straight to the URL becomes the adapter where it is, under its own name: only how the client reaches
+// the server changes, so the person's own settings for that server (enabled or disabled tools, per-tool approvals,
+// trust) keep applying to the same tool names. These are the keys the adapter's entry sets in place of the URL's.
+const ENTRY_KEYS = new Set(["url", "httpUrl", "serverUrl", "type", "transport", "headers", "http_headers", "env_http_headers",
+  "bearer_token_env_var", "command", "args", "startup_timeout_sec", "tool_timeout_sec"]);
+const ENTRY_TABLES = new Set(["http_headers", "env_http_headers"]);
+// The direct connection that becomes the adapter: the one named parallelpreview, else the first. The others go, so the
+// client has one ParallelPreview server.
+const keptConnection = (direct) => direct.find((d) => d.name === MCP_SERVER_NAMES[0]) || direct[0];
+
+// The lines of one TOML table without the given keys; a value that spans lines (an array or inline table) goes whole.
+function tomlWithout(lines, keys) {
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const key = lines[i].match(/^\s*(?:"([^"]+)"|([A-Za-z0-9_-]+))\s*=/);
+    if (!key || !keys.has(key[1] || key[2])) { out.push(lines[i]); continue; }
+    for (let depth = 0, j = i; j < lines.length; j++) {
+      let quote = "";
+      for (const ch of j === i ? lines[j].slice(lines[j].indexOf("=") + 1) : lines[j]) {
+        if (quote) { if (ch === quote) quote = ""; continue; }
+        if (ch === '"' || ch === "'") quote = ch;
+        else if (ch === "[" || ch === "{") depth++;
+        else if (ch === "]" || ch === "}") depth--;
+        else if (ch === "#") break;
+      }
+      i = j;
+      if (depth <= 0) break;
+    }
+  }
+  return out;
+}
+
 // Claude Code keeps its MCP servers in a file it rewrites while running, so its own `claude mcp remove` and `claude mcp
-// add` change them. A connection straight to the URL under one of our names goes first (directConnections).
+// add` change them. A connection straight to the URL under one of our names goes first (directConnections); its
+// permissions name the server, so the adapter takes its name.
 export async function registerMcp(host, { exec = (cmd, args, options = {}) => promisify(execFile)(cmd, args, { timeout: 60_000, ...options }), entry = mcpEntry(), ...opts } = {}) {
   const file = mcpFile(host, opts);
-  const direct = directConnections(host, opts);
-  const replaced = direct.length ? { replaced: direct.map((d) => d.url) } : {};
+  const direct = directConnections(host, opts), keep = keptConnection(direct);
+  const name = keep?.name || MCP_SERVER_NAMES[0];
+  const replaced = direct.length ? { replaced: direct.map((d) => d.url), name } : {};
   if (host === "claude-code") {
     for (const d of direct) await exec("claude", ["mcp", "remove", "--scope", d.scope, d.name], d.project ? { cwd: d.project } : {});
-    await exec("claude", ["mcp", "add", "--scope", "user", "parallelpreview", "--", entry.command, ...entry.args]);
+    await exec("claude", ["mcp", "add", "--scope", "user", name, "--", entry.command, ...entry.args]);
     return { file, how: "claude mcp add --scope user", ...replaced };
   }
   if (host === "codex") {
     const original = existsSync(file) ? readFileSync(file, "utf8") : "";
-    const names = new Set(direct.map((d) => d.name));
-    const text = names.size ? codexSections(original).filter((s) => !names.has(s.server)).map((s) => s.lines.join("\n")).join("\n").replace(/\n{3,}/g, "\n\n") : original;
-    const block = ["[mcp_servers.parallelpreview]", `command = ${tomlString(entry.command)}`, `args = [${entry.args.map(tomlString).join(", ")}]`, "startup_timeout_sec = 60", "tool_timeout_sec = 3900"].join("\n");
-    writeFileKeepingBackup(file, `${text}${text && !text.endsWith("\n") ? "\n" : ""}${text ? "\n" : ""}${block}\n`);
-    return { file, ...replaced };
+    const drop = new Set(direct.map((d) => d.name).filter((n) => n !== name));
+    const block = [`[mcp_servers.${name}]`, `command = ${tomlString(entry.command)}`, `args = [${entry.args.map(tomlString).join(", ")}]`, "startup_timeout_sec = 60", "tool_timeout_sec = 3900"];
+    if (keep) {
+      const sections = codexSections(original).filter((s) => s.lines.length && !drop.has(s.server) && !(s.server === name && ENTRY_TABLES.has(s.sub)));
+      const text = sections.map((s) => (s.server === name && s.main ? [...block, ...tomlWithout(s.lines.slice(1), ENTRY_KEYS)] : s.lines).join("\n")).join("\n").replace(/\n{3,}/g, "\n\n");
+      writeFileKeepingBackup(file, text.endsWith("\n") ? text : `${text}\n`);
+      return { file, ...replaced };
+    }
+    writeFileKeepingBackup(file, `${original}${original && !original.endsWith("\n") ? "\n" : ""}${original ? "\n" : ""}${block.join("\n")}\n`);
+    return { file };
   }
   const config = readJsonFile(file) || {};
   const servers = { ...(config.mcpServers || {}) };
+  const own = keep ? Object.fromEntries(Object.entries(servers[name] || {}).filter(([k]) => !ENTRY_KEYS.has(k))) : {};
   for (const d of direct) delete servers[d.name];
-  config.mcpServers = { ...servers, parallelpreview: { command: entry.command, args: entry.args } };
+  config.mcpServers = { ...servers, [name]: { ...own, command: entry.command, args: entry.args } };
   writeFileKeepingBackup(file, JSON.stringify(config, null, 2) + "\n");
   return { file, ...replaced };
 }
@@ -242,11 +282,11 @@ export function setupPlan(host, { service = true, ...opts } = {}) {
   const config = hostConfig(host, opts);
   if (!config) return null;
   const registered = mcpRegistered(host, opts), plugin = host === "claude-code" ? claudePlugin(opts) : null;
-  const direct = registered ? [] : directConnections(host, opts);
+  const direct = registered ? [] : directConnections(host, opts), keep = keptConnection(direct);
   const unit = SERVICE_HOSTS.includes(host) && service ? serviceUnit(opts) : null;
   return [
     { step: "mcp", done: !!registered, text: registered ? `MCP server: already set up (${registered === "plugin" ? "ParallelPreview plugin" : registered})`
-      : `MCP server "parallelpreview" in ${host === "claude-code" ? "Claude Code's user settings (claude mcp add --scope user)" : mcpFile(host, opts)}${direct.length ? `, in place of the connection straight to ${direct[0].url}, which brings no feedback back in ${NAMES[host]}` : ""}` },
+      : `MCP server "${keep?.name || MCP_SERVER_NAMES[0]}" in ${host === "claude-code" ? "Claude Code's user settings (claude mcp add --scope user)" : mcpFile(host, opts)}${keep ? `, in place of the connection straight to ${keep.url}, which brings no feedback back in ${NAMES[host]}; your own settings for that server stay` : ""}` },
     hooksStep(host, config, plugin, opts),
     ...(unit ? [{ step: "service", done: serviceInstalled(opts), text: `Background service (${unit.kind}: ${unit.file})${!serviceInstalled(opts) && existsSync(unit.file) ? ", replacing the one an earlier ParallelPreview release set up" : ""}, always running on this computer: ${SERVICE_PURPOSE[host]}` }] : []),
   ];

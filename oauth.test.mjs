@@ -234,7 +234,7 @@ test("before sign-in every tool is listed and a call returns the sign-in link; a
     client.setNotificationHandler(ToolListChangedNotificationSchema, () => { changed = true; });
     const before = (await client.listTools()).tools.map((t) => t.name);
     assert.ok(["sandbox_start", "sandbox_review", "sandbox_report", "sandbox_sync"].every((n) => before.includes(n)), before.join(" "));
-    assert.deepEqual(before, [...catalogueNames, "parallelpreview_connect"]);
+    assert.deepEqual(before, [...catalogueNames, "parallelpreview_connect", "parallelpreview_read_feedback"]);
     const url = await until(() => f.session.status());
     const early = await client.callTool({ name: "sandbox_list", arguments: {} });
     assert.equal(early.isError, true);
@@ -259,7 +259,7 @@ test("with a saved sign-in the adapter connects before it answers, and lists and
     await f.session.ensureLogin();
     client = await adapter(f);
     assert.match(client.getInstructions(), /^Give boxes a goal\.\n/, "the live instructions, then the setup this computer still needs");
-    assert.deepEqual((await client.listTools()).tools.map((t) => t.name), ["sandbox_list", "parallelpreview_connect"]);
+    assert.deepEqual((await client.listTools()).tools.map((t) => t.name), ["sandbox_list", "parallelpreview_connect", "parallelpreview_read_feedback"]);
   } finally { await client?.close(); await f.close(); }
 });
 
@@ -292,7 +292,7 @@ test("a rejected saved refresh opens sign-in while stdio stays available", async
     client = await adapter(f);
     const url = await until(() => f.session.status());
     assert.equal(f.rotates, 1);
-    assert.deepEqual((await client.listTools()).tools.map((t) => t.name), [...catalogueNames, "parallelpreview_connect"]);
+    assert.deepEqual((await client.listTools()).tools.map((t) => t.name), [...catalogueNames, "parallelpreview_connect", "parallelpreview_read_feedback"]);
     await fetch(url);
     await until(async () => (await client.listTools()).tools.some((t) => t.name === "sandbox_list"));
     assert.equal((await client.callTool({ name: "sandbox_list", arguments: {} })).content[0].text, "boxes listed");

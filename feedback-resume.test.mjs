@@ -347,16 +347,36 @@ test("a connection straight to the URL is not set up: installing puts the adapte
   assert.match(ran[2], /^claude mcp add --scope user parallelpreview -- /);
   assert.deepEqual(result.done.find((d) => d.step === "mcp").replaced, [URL, URL]);
 
-  // Codex: the URL table and its sub-table go, other servers and settings stay.
+  // Codex: the URL table becomes the adapter where it is. How it is reached (url, token, headers) goes; the person's own
+  // settings for that server (which tools, per-tool approvals) stay; another direct connection of ours goes.
   const chome = tmp(), cenv = { CODEX_HOME: join(chome, ".codex"), PSBX_FEEDBACK_DIR: join(chome, "fb"), PATH: "/usr/bin" };
   mkdirSync(cenv.CODEX_HOME, { recursive: true });
-  writeFileSync(join(cenv.CODEX_HOME, "config.toml"), `model = "gpt-5"\n\n[mcp_servers.parallelpreview]\nurl = "${URL}"\n\n[mcp_servers.parallelpreview.http_headers]\nX-Test = "1"\n\n[mcp_servers.other]\ncommand = "x"\n`);
+  writeFileSync(join(cenv.CODEX_HOME, "config.toml"), [`model = "gpt-5"`, "", "[mcp_servers.parallelpreview]", `url = "${URL}"`, `bearer_token_env_var = "PP_TOKEN"`,
+    "enabled_tools = [", `  "sandbox_list",`, `  "sandbox_report",`, "]", `disabled_tools = ["sandbox_exec"] # no shell in boxes`, "tool_timeout_sec = 120", "",
+    "[mcp_servers.parallelpreview.http_headers]", `X-Test = "1"`, "", "[mcp_servers.parallelpreview.tools.sandbox_review]", `approval_mode = "prompt"`, "",
+    "[mcp_servers.parallelsandbox]", `url = "${URL}"`, "", "[mcp_servers.other]", `command = "x"`, ""].join("\n"));
   assert.equal(mcpRegistered("codex", { home: chome, env: cenv }), "");
+  assert.match(setupPlan("codex", { home: chome, env: cenv, service: false }).find((p) => p.step === "mcp").text, /MCP server "parallelpreview" .*; your own settings for that server stay/);
   await setup("codex", { home: chome, env: cenv, exec: async () => {}, service: false });
   const toml = readFileSync(join(cenv.CODEX_HOME, "config.toml"), "utf8");
-  assert.doesNotMatch(toml, /url = |http_headers/);
-  assert.match(toml, /^model = "gpt-5"\n\n\[mcp_servers\.other\]\ncommand = "x"\n\n\[mcp_servers\.parallelpreview\]\ncommand = /);
+  assert.doesNotMatch(toml, /url = |http_headers|bearer_token_env_var|X-Test|\[mcp_servers\.parallelsandbox\]|tool_timeout_sec = 120/);
+  assert.match(toml, /^model = "gpt-5"\n\n\[mcp_servers\.parallelpreview\]\ncommand = .*\nargs = .*\nstartup_timeout_sec = 60\ntool_timeout_sec = 3900\nenabled_tools = \[\n  "sandbox_list",\n  "sandbox_report",\n\]\ndisabled_tools = \["sandbox_exec"\] # no shell in boxes\n\n\[mcp_servers\.parallelpreview\.tools\.sandbox_review\]\napproval_mode = "prompt"\n\n\[mcp_servers\.other\]\ncommand = "x"\n$/);
   assert.equal(mcpRegistered("codex", { home: chome, env: cenv }), "parallelpreview");
+  // Installing again changes nothing.
+  await setup("codex", { home: chome, env: cenv, exec: async () => {}, service: false });
+  assert.equal(readFileSync(join(cenv.CODEX_HOME, "config.toml"), "utf8"), toml);
+
+  // Under an earlier name, the adapter keeps that name, so the settings and permissions that name it still apply.
+  const ohome = tmp(), oenv = { CODEX_HOME: join(ohome, ".codex"), PSBX_FEEDBACK_DIR: join(ohome, "fb"), PATH: "/usr/bin" };
+  mkdirSync(oenv.CODEX_HOME, { recursive: true });
+  writeFileSync(join(oenv.CODEX_HOME, "config.toml"), `[mcp_servers.parallelsandbox]\nurl = "${URL}"\ndisabled_tools = ["sandbox_stop"]\n`);
+  await setup("codex", { home: ohome, env: oenv, exec: async () => {}, service: false });
+  assert.match(readFileSync(join(oenv.CODEX_HOME, "config.toml"), "utf8"), /^\[mcp_servers\.parallelsandbox\]\ncommand = [^\n]*\nargs = [^\n]*\nstartup_timeout_sec = 60\ntool_timeout_sec = 3900\ndisabled_tools = \["sandbox_stop"\]\n$/);
+  const ran2 = [], chome2 = tmp(), cenv2 = { CLAUDE_CONFIG_DIR: join(chome2, ".claude"), PSBX_FEEDBACK_DIR: join(chome2, "fb"), PATH: "/usr/bin" };
+  mkdirSync(cenv2.CLAUDE_CONFIG_DIR, { recursive: true });
+  writeFileSync(join(cenv2.CLAUDE_CONFIG_DIR, ".claude.json"), JSON.stringify({ mcpServers: { parallelsandbox: { type: "http", url: URL } } }));
+  await setup("claude-code", { home: chome2, env: cenv2, service: false, exec: async (cmd, args) => { ran2.push([cmd, ...args].join(" ")); } });
+  assert.match(ran2[1], /^claude mcp add --scope user parallelsandbox -- /);
 
   // Cursor: the URL entry is replaced, the other server kept.
   const uhome = tmp();
@@ -366,6 +386,15 @@ test("a connection straight to the URL is not set up: installing puts the adapte
   const cursor = JSON.parse(readFileSync(join(uhome, ".cursor", "mcp.json"), "utf8"));
   assert.equal(cursor.mcpServers.other.command, "x");
   assert.ok(cursor.mcpServers.parallelpreview.command && !cursor.mcpServers.parallelpreview.url);
+
+  // Gemini CLI: the tools it may use and its trust setting stay with the server.
+  const ghome = tmp();
+  mkdirSync(join(ghome, ".gemini"), { recursive: true });
+  writeFileSync(join(ghome, ".gemini", "settings.json"), JSON.stringify({ mcpServers: { parallelpreview: { httpUrl: URL, headers: { "X-Test": "1" }, excludeTools: ["sandbox_exec"], trust: false, timeout: 600000 } } }));
+  await setup("gemini", { home: ghome, env: cenv, exec: async () => {} });
+  const gemini = JSON.parse(readFileSync(join(ghome, ".gemini", "settings.json"), "utf8")).mcpServers.parallelpreview;
+  assert.deepEqual(Object.keys(gemini).sort(), ["args", "command", "excludeTools", "timeout", "trust"]);
+  assert.deepEqual([gemini.excludeTools, gemini.trust, gemini.timeout], [["sandbox_exec"], false, 600000]);
 });
 
 test("uninstall takes the hooks and the service back and keeps other settings", async () => {
