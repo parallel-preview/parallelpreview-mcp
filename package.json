@@ -1,8 +1,8 @@
 {
   "name": "parallelpreview-mcp",
-  "version": "0.9.12",
+  "version": "0.9.13",
   "mcpName": "com.parallelpreview/parallelpreview",
-  "description": "ParallelPreview puts the versions your AI hands over in one row on the web, nothing to install: open one, use it like a real user, talk and circle what's wrong, and the AI makes the next one. That's how you iterate fast on your user experience. Versions from tasks your AI runs at once all land there, and you can pass one waiting for you to someone else to try.",
+  "description": "ParallelPreview puts the versions your AI hands over in one row on the web, nothing to install: open one, use it like a real user, talk and circle what's wrong, and the AI makes the next one. That's how you iterate fast on your user experience. Versions from tasks your AI runs at once all land there. Each time one comes in, your review twin tries it alongside you; to get more people on it, send it out to test with real people and AIs.",
   "type": "module",
   "bin": {
     "parallelpreview-mcp": "index.mjs",
@@ -20,6 +20,7 @@
     "feedback-resume.mjs",
     "feedback-service.mjs",
     "feedback-agent.mjs",
+    "twin-capture.mjs",
     "session-host.mjs",
     "session-bridge.mjs",
     "native-claude.mjs",

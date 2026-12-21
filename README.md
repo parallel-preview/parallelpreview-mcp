@@ -3,7 +3,7 @@
 [![parallel-preview/parallelpreview-mcp MCP server](https://glama.ai/mcp/servers/parallel-preview/parallelpreview-mcp/badges/score.svg)](https://glama.ai/mcp/servers/parallel-preview/parallelpreview-mcp)
 [![ParallelPreview MCP connector](https://glama.ai/mcp/connectors/com.parallelpreview/parallelpreview/badges/score.svg)](https://glama.ai/mcp/connectors/com.parallelpreview/parallelpreview)
 
-ParallelPreview puts the versions your AI hands over in one row on the web, nothing to install: open one, use it like a real user, talk and circle what's wrong, and the AI makes the next one. That's how you iterate fast on your user experience. Versions from tasks your AI runs at once all land there, and you can pass one waiting for you to someone else to try.
+ParallelPreview puts the versions your AI hands over in one row on the web, nothing to install: open one, use it like a real user, talk and circle what's wrong, and the AI makes the next one. That's how you iterate fast on your user experience. Versions from tasks your AI runs at once all land there. Each time one comes in, your review twin tries it alongside you; to get more people on it, send it out to test with real people and AIs.
 
 This package is the local stdio adapter that connects your AI to ParallelPreview, and it can send a folder from your machine, including changes you have not committed yet.
 

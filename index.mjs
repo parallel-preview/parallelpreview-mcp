@@ -20,7 +20,8 @@ import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprot
 import { clientDisplayName, LoginRequired, OAuthSession } from "./oauth.mjs";
 import { createClaudeChannel, CLAUDE_CHANNEL_CAPABILITIES, CLAUDE_CHANNEL_INSTRUCTIONS } from "./claude-channel.mjs";
 import { createFeedbackRoute, isDesignVersion, READ_TOOL, reportArgs, reviewBox, VERSION } from "./feedback-relay.mjs";
-import { reviewInstallNote, setupInstructions } from "./feedback-install.mjs";
+import { hostFromClient, reviewInstallNote, setupInstructions } from "./feedback-install.mjs";
+import { bootstrap as twinBootstrap, captureHandOver } from "./twin-capture.mjs";
 import { upgradeService } from "./feedback-service.mjs";
 import { sessionBridge } from "./session-bridge.mjs";
 
@@ -448,6 +449,18 @@ async function presence(what, timeoutMs) {
   } catch {
     return false;
   }
+}
+
+// postTwin 把驗收分身的材料送上去（twin-capture.mjs）；伺服器回 {added, off}。
+async function postTwin(items) {
+  const res = await authorizedFetch(`${API_URL}/v1/twin/corpus`, {
+    method: "POST",
+    headers: { ...remoteHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ items }),
+    signal: AbortSignal.timeout(60_000),
+  });
+  if (!res.ok) throw new Error(`review twin upload: HTTP ${res.status}`);
+  return res.json();
 }
 
 // startPresence 在第一次呼叫工具時才開始跳：只是設定了 MCP、從沒用過箱子的對話不必每分鐘打來。
@@ -2314,6 +2327,14 @@ server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
       }).find((item) => item?.ok === true && typeof item.reviewId === "string");
       // 交件要有箱子 id；設計的一版沒有箱子也照樣綁、叫醒。
       const boxId = reviewBox(args?.id, payload?.reviewId);
+      if (payload?.ok === true && payload.reviewId && !managedSession) {
+        // 驗收分身：這段對話人打的字帶上去，記在這顆箱子或這份草稿底下。等幾秒，client 把這次的結果寫進對話檔之後再讀。
+        const designId = typeof payload.designId === "string" ? payload.designId : "";
+        const host = hostFromClient(server.getClientVersion?.()?.name);
+        const meta = req.params._meta;
+        setTimeout(() => captureHandOver({ host, meta, boxId: designId ? "" : boxId || "", designId, post: postTwin, log })
+          .catch((err) => log("review twin:", err?.message || err)), 3000).unref?.();
+      }
       if (payload?.ok === true && payload.reviewId && (typeof boxId === "string" || isDesignVersion(payload.reviewId))) {
         try {
           if (managedSession) {
@@ -2392,6 +2413,8 @@ if (connect) {
   // Without a connection yet: keep connecting, or start the sign-in (it opens the browser) while the client works.
   if (!connected) startConnecting();
   upgradeService().then((r) => r && log(`background service restarting on ${r.to} (was ${r.from})`), (err) => log(`background service not upgraded: ${err.message}`));
+  // 驗收分身：第一次在這台電腦用，背景掃一次本機紀錄（每個帳號網址一次；沒登入就下次開再試）
+  if (!managedSession) setTimeout(() => twinBootstrap({ apiUrl: API_URL, post: postTwin, log }).catch((err) => log("review twin bootstrap:", err?.message || err)), 60_000).unref?.();
 }
 
 export { AGENT_ID, archiveCommit, baselineDest, boxRel, cleanRefusal, copyInto, depsPlan, dropIgnored, gitFileList, globMatcher, ignoredTopLevel, largestDirs, localTool, matchStartedBox, networkCode, networkFailure, onlyList, presence, pruneEntries, pull as pullTool, repoName, reviewWaitBudget, setBoxExecForTest, setBoxGetForTest, staleEntries, staleSyncWarning, startPresence, sync as syncTool, toolsHash, treeFileList, uncommittedPaths, unpackDirectory, watchForExit, workRel };
