@@ -1319,7 +1319,7 @@
           },
           "egressId": {
             "type": "string",
-            "description": "An existing fixed IP resource id; default keeps the account default IP"
+            "description": "Which of the account's fixed IPs egress: dedicated uses, by id: default (when left out) is the one that comes with the plan, others are ones bought in addition"
           },
           "egress": {
             "type": "string",
@@ -1327,7 +1327,7 @@
               "shared",
               "dedicated"
             ],
-            "description": "Where the box's outbound traffic comes from. shared (default): its host's address, shared with other boxes and changing between boxes. dedicated: the account's own fixed IP (allocated on first use and kept until DELETE /v1/egress-ip or until neither a box nor the account's egress proxy has used it for 30 days; the next one gets a new address), the same for every box that uses it, for sites that remember the address a login came from or allowlist it. Several boxes can use it at once. Only TCP leaves such a box (UDP is blocked, DNS still works; browsers fall back from QUIC to TCP). It adds the IPv4 price (5 credits an hour) for the minutes any such box of the account runs, counted once however many run at the same time"
+            "description": "Where the box's outbound traffic comes from. shared (default): its host's address, shared with other boxes and changing between boxes. dedicated: the account's own fixed IP, the same for every box that uses it, for sites that remember the address a login came from or allowlist it. It comes with CubeLV's Pro+ and Max+ plans (opening Settings > Subscription in CubeLV once gets it ready); an account without one gets an error. Several boxes can use it at once. Only TCP leaves such a box (UDP is blocked, DNS still works; browsers fall back from QUIC to TCP)"
           }
         },
         "required": [

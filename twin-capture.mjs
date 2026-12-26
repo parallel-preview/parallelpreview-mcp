@@ -1,10 +1,12 @@
-// twin-capture.mjs — 驗收分身學人格的材料，從這台電腦帶上去（control internal/boxes/twin_learn.go）。
+// twin-capture.mjs — 驗收分身學人怎麼驗收的材料，從這台電腦帶上去（control internal/boxes/twin_learn.go）。
 //
 //   - 交件（sandbox_review）、畫草稿（sandbox_draft）那一刻：那段對話裡人打給 AI 的字，每句連同它回的那則 AI 訊息
 //     （打字前看到的最後一則 AI 文字；選項題是題目與選項），記在那顆箱子或那份草稿底下。驗收分身驗這條線時讀它。
 //     Claude Code 從 ~/.claude/projects 的對話檔、Codex 從 $CODEX_HOME/sessions 的 rollout 讀；只讀上次讀到之後新寫的。
-//   - 第一次在這台電腦用：背景掃一次本機的 Claude Code、Codex 紀錄（人打的字）與規範檔（CLAUDE.md、AGENTS.md、memory）。
-// 只帶人自己打的字與規範檔；email、電話、金鑰、token 先換掉。人在設定裡關掉驗收分身，伺服器回 off 就不再帶。
+//   - 第一次在這台電腦用：背景掃一次本機的紀錄，帶兩樣：人在平行驗收送過的回報（回到 Claude Code 對話裡的那些，
+//     伺服器上的只留 7 天），每份連同它回的那次交件；與人打給 AI 的字。
+// 規範檔（CLAUDE.md、AGENTS.md、memory）不帶：那是人要 AI 怎麼做事，不是人怎麼驗收。
+// email、電話、金鑰、token 先換掉。人在設定裡關掉驗收分身，伺服器回 off 就不再帶。
 
 import { createHash } from "node:crypto";
 import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -13,13 +15,14 @@ import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
 const TEXT_MAX = 4000;
+const REPORT_MAX = 12_000;
 const REPLIED_MAX = 3000;
 const BATCH = 100;
-// 第一次掃本機最多帶多少字、看多久以內的對話、讀幾份規範檔
+// 第一次掃本機最多帶多少打的字、看多久以內的對話；回報全帶。
 const BOOTSTRAP_CHARS = 1_500_000;
 const BOOTSTRAP_DAYS = 90;
-const RULE_FILE_MAX = 20_000;
-const RULE_FILES_MAX = 120;
+// 掃本機這件事的版次：帶的材料換了就加一，掃過舊版次的電腦再掃一次（伺服器同一份不記兩次）。
+const BOOTSTRAP_VERSION = 2;
 
 export const twinStateDir = (env = process.env, home = homedir()) =>
   join(dirname(env.PSBX_FEEDBACK_DIR || join(home, ".cache", "parallelsandbox", "feedback")), "twin");
@@ -49,11 +52,41 @@ function blocksText(content, keep = () => true) {
   return content.filter((b) => b && b.type === "text" && typeof b.text === "string" && keep(b.text)).map((b) => b.text).join("\n");
 }
 
-// claudeReader 一行一行讀 Claude Code 的對話檔，記住最後一則 AI 文字與還沒回的選項題，吐出人打的每一句。
+// reportsIn 找出一個工具結果裡人送的回報：每個工具都會帶的 fromHuman，與 sandbox_report 直接回的那一份。
+function reportsIn(text) {
+  const parse = (s) => { try { return JSON.parse(s); } catch { return null; } };
+  const isReport = (o) => o && typeof o === "object" && typeof o.id === "string" && Array.isArray(o.notes) && Array.isArray(o.recordings);
+  const root = parse(text) ?? parse(text.slice(Math.max(0, text.indexOf("{"))));
+  if (!root || typeof root !== "object") return [];
+  const left = [].concat(root.fromHuman ?? []).map((x) => (typeof x === "string" ? parse(x) : x));
+  return [root, root.report, ...left].filter(isReport);
+}
+
+// reportText 是一份回報裡人自己講的：整體一句、每個圈寫的與圖上的字、錄影的逐字稿。驗收分身自己挑的點（id 是 twin- 開頭）不是人講的。
+function reportText(report) {
+  const out = [String(report.text || "").trim()];
+  for (const n of report.notes) {
+    if (!n || typeof n !== "object" || String(n.id || "").startsWith("twin-")) continue;
+    const labels = (Array.isArray(n.labels) ? n.labels : []).map((l) => String(l?.text || "").trim()).filter(Boolean);
+    const text = [String(n.text || "").trim(), ...labels].filter(Boolean).join(" / ");
+    if (text) out.push(`- ${text}`);
+  }
+  for (const r of report.recordings) {
+    const said = (Array.isArray(r?.transcript) ? r.transcript : []).map((seg) => String(seg?.text || "").trim()).filter(Boolean).join(" ");
+    if (said) out.push(said);
+  }
+  return out.filter(Boolean).join("\n");
+}
+
+// claudeReader 一行一行讀 Claude Code 的對話檔，記住最後一則 AI 文字、還沒回的選項題與最後一次交件，
+// 吐出人打的每一句（items）與人在平行驗收送的每一份回報（reports）。
 export function claudeReader(state = {}) {
-  const st = { lastAI: state.lastAI || "", lastAIMessage: state.lastAIMessage || "", questions: state.questions || {} };
+  const st = { lastAI: state.lastAI || "", lastAIMessage: state.lastAIMessage || "", questions: state.questions || {}, handed: state.handed || "" };
   const items = [];
+  const reports = [];
   function line(raw) {
+    // 工具結果佔對話檔的大半：沒有回報、也不是選項題回答的不解析
+    if (raw.includes('"tool_result"') && !raw.includes("recordings") && !raw.includes('"answers"')) return;
     let r;
     try { r = JSON.parse(raw); } catch { return; }
     if (!r || r.isSidechain) return;
@@ -68,6 +101,8 @@ export function claudeReader(state = {}) {
         if (b?.type === "tool_use" && b.name === "AskUserQuestion" && Array.isArray(b.input?.questions)) {
           st.questions[b.id] = b.input.questions.map((q) => `${q.question}\n${(q.options || []).map((o) => `- ${o.label}${o.description ? `: ${o.description}` : ""}`).join("\n")}`).join("\n\n");
         }
+        if (b?.type === "tool_use" && /sandbox_review$/.test(b.name || "") && b.input?.what) st.handed = clip(String(b.input.what), REPLIED_MAX);
+        if (b?.type === "tool_use" && /sandbox_draft$/.test(b.name || "") && b.input?.topic) st.handed = clip([b.input.topic, b.input.note].filter(Boolean).join("\n"), REPLIED_MAX);
       }
       return;
     }
@@ -85,6 +120,10 @@ export function claudeReader(state = {}) {
         push(Object.values(ans).join("\n"), st.questions[toolId], r.timestamp);
         delete st.questions[toolId];
       }
+      for (const b of content) {
+        if (b?.type !== "tool_result") continue;
+        for (const part of typeof b.content === "string" ? [b.content] : (b.content || []).map((c) => c?.text)) pushReports(part, r.timestamp);
+      }
       return;
     }
     const origin = r.origin?.kind || r.turnOrigin || "";
@@ -98,7 +137,14 @@ export function claudeReader(state = {}) {
     if (!t) return;
     items.push({ kind: "reply", text: clip(t, TEXT_MAX), repliedTo: redact(repliedTo || ""), at: at || undefined });
   }
-  return { line, items, state: () => ({ lastAI: st.lastAI, lastAIMessage: st.lastAIMessage, questions: st.questions }) };
+  function pushReports(text, at) {
+    if (typeof text !== "string" || !text.includes("recordings")) return;
+    for (const report of reportsIn(text)) {
+      const said = redact(reportText(report)).trim();
+      if (said) reports.push({ kind: "report", reportId: report.id, from: report.from, text: clip(said, REPORT_MAX), repliedTo: redact(st.handed), at: at || undefined });
+    }
+  }
+  return { line, items, reports, state: () => ({ lastAI: st.lastAI, lastAIMessage: st.lastAIMessage, questions: st.questions, handed: st.handed }) };
 }
 
 // codexReader 讀 Codex 的 rollout：UserMessage 是人打的，AgentMessage 是 AI 說的（帶 questions 的是它問的選項題）。
@@ -121,7 +167,7 @@ export function codexReader(state = {}) {
       items.push({ kind: "reply", text: clip(redact(text).trim(), TEXT_MAX), repliedTo: redact(st.lastAI), at: r.timestamp || undefined });
     }
   }
-  return { line, items, state: () => ({ lastAI: st.lastAI }) };
+  return { line, items, reports: [], state: () => ({ lastAI: st.lastAI }) };
 }
 
 // readFrom 從 offset 讀到檔尾（只讀完整的行：最後一行還沒寫完就留到下次），回下一次的 offset。
@@ -166,6 +212,16 @@ function tail(path, bytes) {
     readSync(fd, buf, 0, buf.length, start);
     return buf.toString("utf8");
   } finally { closeSync(fd); }
+}
+
+// fileHas 看檔案裡有沒有這串字（英數），一塊一塊比對位元組，不解碼也不切行：對話檔加起來常有幾十 GB。
+async function fileHas(path, needle) {
+  let tailBytes = Buffer.alloc(0);
+  for await (const chunk of createReadStream(path, { highWaterMark: 1 << 20 })) {
+    if (chunk.includes(needle) || Buffer.concat([tailBytes, chunk.subarray(0, needle.length - 1)]).includes(needle)) return true;
+    tailBytes = Buffer.from(chunk.subarray(-(needle.length - 1)));
+  }
+  return false;
 }
 
 const slug = (cwd) => cwd.replace(/[^A-Za-z0-9]/g, "-");
@@ -262,18 +318,11 @@ function recentFiles(dir, match, days, depth = 0, out = []) {
   return out;
 }
 
-function ruleFile(path, source) {
-  try {
-    const text = readFileSync(path, "utf8").trim();
-    return text ? { kind: "rule", text: clip(redact(text), RULE_FILE_MAX), source } : null;
-  } catch { return null; }
-}
-
-// bootstrap 掃一次本機（每個帳號網址一次、同時只有一個 adapter 在掃），送完記號，之後交件帶上來的接著長。
+// bootstrap 掃一次本機（每個帳號網址、每個版次一次，同時只有一個 adapter 在掃），送完記號，之後的回報與交件帶上來的接著長。
 export async function bootstrap({ apiUrl, post, home = homedir(), env = process.env, log = () => {} }) {
   const dir = twinStateDir(env, home);
   const done = join(dir, `bootstrap-${createHash("sha256").update(apiUrl).digest("hex").slice(0, 16)}.json`);
-  if (existsSync(done)) return 0;
+  if (readJSON(done, {}).version === BOOTSTRAP_VERSION) return 0;
   mkdirSync(dir, { recursive: true });
   const lock = `${done}.lock`;
   try {
@@ -283,50 +332,35 @@ export async function bootstrap({ apiUrl, post, home = homedir(), env = process.
   try {
     const claudeHome = env.CLAUDE_CONFIG_DIR || join(home, ".claude");
     const codexHome = env.CODEX_HOME || join(home, ".codex");
-    const rules = [];
-    const cwds = new Set();
-    const addRule = (path, source) => { if (rules.length < RULE_FILES_MAX) { const r = ruleFile(path, source); if (r) rules.push(r); } };
-    addRule(join(claudeHome, "CLAUDE.md"), "~/.claude/CLAUDE.md");
-    addRule(join(codexHome, "AGENTS.md"), "~/.codex/AGENTS.md");
     const projects = join(claudeHome, "projects");
-    if (existsSync(projects)) {
-      for (const p of readdirSync(projects)) {
-        const mem = join(projects, p, "memory");
-        if (existsSync(mem)) for (const f of readdirSync(mem).filter((f) => f.endsWith(".md"))) addRule(join(mem, f), `memory/${f}`);
-      }
-    }
-    // 人打的字：新的對話先，帶到字數上限為止
+    // 新的對話先：回報全帶（同一份會回到好幾個工具結果裡，照回報編號只帶一次），人打的字帶到字數上限為止
     const sessions = [
       ...recentFiles(projects, (n) => n.endsWith(".jsonl"), BOOTSTRAP_DAYS).map((x) => ({ ...x, host: "claude-code" })),
       ...recentFiles(join(codexHome, "sessions"), (n) => n.startsWith("rollout-") && n.endsWith(".jsonl"), BOOTSTRAP_DAYS).map((x) => ({ ...x, host: "codex" })),
     ].sort((a, b) => b.m - a.m);
     let chars = 0;
     const typed = [];
+    const reports = new Map();
     for (const s of sessions) {
-      if (chars >= BOOTSTRAP_CHARS) break;
+      if (chars >= BOOTSTRAP_CHARS && (s.host === "codex" || !(await fileHas(s.p, "fromHuman")))) continue;
       const r = s.host === "codex" ? codexReader() : claudeReader();
       let cwd = "";
       await readFrom(s.p, 0, (raw) => {
-        if (!cwd) {
-          const m = raw.match(/"cwd":"([^"]+)"/);
-          if (m) { cwd = m[1]; if (cwds.size < 40) cwds.add(cwd); }
-        }
+        if (!cwd) cwd = raw.match(/"cwd":"([^"]+)"/)?.[1] || "";
         r.line(raw);
       });
+      const from = { conversation: basename(s.p, ".jsonl"), client: s.host, source: cwd ? basename(cwd) : undefined };
+      for (const it of r.reports) if (!reports.has(it.reportId)) reports.set(it.reportId, { ...it, ...from });
       for (const it of r.items) {
         if (chars >= BOOTSTRAP_CHARS) break;
         chars += it.text.length + Math.min(it.repliedTo.length, 1200);
-        typed.push({ ...it, conversation: basename(s.p, ".jsonl"), client: s.host, source: cwd ? basename(cwd) : undefined });
+        typed.push({ ...it, ...from });
       }
     }
-    for (const cwd of cwds) {
-      addRule(join(cwd, "CLAUDE.md"), `${basename(cwd)}/CLAUDE.md`);
-      addRule(join(cwd, "AGENTS.md"), `${basename(cwd)}/AGENTS.md`);
-    }
-    const sent = await postCorpus(post, [...rules, ...typed]);
-    writeJSON(done, { at: new Date().toISOString(), rules: rules.length, typed: typed.length, off: !sent });
-    log(`review twin: sent ${rules.length} rule files and ${typed.length} typed messages from this computer`);
-    return rules.length + typed.length;
+    const sent = await postCorpus(post, [...reports.values(), ...typed]);
+    writeJSON(done, { version: BOOTSTRAP_VERSION, at: new Date().toISOString(), reports: reports.size, typed: typed.length, off: !sent });
+    log(`review twin: sent ${reports.size} reports and ${typed.length} typed messages from this computer`);
+    return reports.size + typed.length;
   } finally {
     rmSync(lock, { force: true });
   }

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bootstrap, captureHandOver, claudeReader, codexReader, findCodexRollout, redact } from "./twin-capture.mjs";
@@ -97,30 +97,76 @@ test("findCodexRollout finds the thread's file", () => {
   assert.equal(findCodexRollout({ home, env: {}, threadId: "nope", now }), "");
 });
 
-test("bootstrap sends rule files and typed messages once per account url", async () => {
+const report = (id, extra = {}) => ({ id, reviewId: "rev", text: "", notes: [], recordings: [], from: { kind: "account", tenantId: "t1", name: "Lin" }, ...extra });
+const toolResult = (...texts) => ({ type: "user", timestamp: "2026-12-20T11:00:00Z", message: { content: [{ type: "tool_result", tool_use_id: "t9", content: texts.map((text) => ({ type: "text", text })) }] } });
+const handOver = (name, input) => ai("h", "交件了", [{ type: "tool_use", id: "t8", name: `mcp__parallelpreview__${name}`, input }]);
+
+test("claudeReader takes the reports the person sent, each with the hand-over it answers", () => {
+  const r = claudeReader();
+  const first = report("r1", {
+    text: "整體可以",
+    notes: [{ id: "n1", text: "這個 gap 太大", labels: [{ text: "拿掉" }] }, { id: "twin-9f", text: "我分不清這個按鈕" }],
+    recordings: [{ transcript: [{ text: "這排要對齊" }, { text: "整個靠左" }] }],
+  });
+  const lines = jl(
+    handOver("sandbox_review", { what: "列表改好了，點一張卡再返回" }),
+    toolResult(JSON.stringify({ exitCode: 0 }), JSON.stringify({ fromHuman: [JSON.stringify(first), report("r2", { notes: [{ id: "twin-1", text: "沒有說明" }] })] })),
+    handOver("sandbox_draft", { topic: "預約頁", note: "第二版" }),
+    toolResult(`Feedback:\n${JSON.stringify({ report: report("r3", { text: "可以，照這樣做" }) })}`),
+  );
+  for (const line of lines.trim().split("\n")) r.line(line);
+  assert.deepEqual(r.items, []);
+  assert.deepEqual(r.reports.map((i) => [i.reportId, i.text, i.repliedTo]), [
+    ["r1", "整體可以\n- 這個 gap 太大 / 拿掉\n這排要對齊 整個靠左", "列表改好了，點一張卡再返回"],
+    ["r3", "可以，照這樣做", "預約頁\n第二版"],
+  ]);
+  assert.deepEqual(r.reports[0].from, { kind: "account", tenantId: "t1", name: "Lin" });
+});
+
+test("bootstrap sends past reports and typed messages once, and leaves rule files alone", async () => {
   const home = tmp();
   const env = { PSBX_FEEDBACK_DIR: join(home, "fb", "feedback") };
   const proj = join(home, ".claude", "projects", "-work-app");
   mkdirSync(join(proj, "memory"), { recursive: true });
-  mkdirSync(join(home, "work-app"), { recursive: true });
   writeFileSync(join(home, ".claude", "CLAUDE.md"), "所有回覆使用繁體中文");
   writeFileSync(join(proj, "memory", "feedback_no_divider.md"), "分頁列底下不畫分隔線");
-  writeFileSync(join(home, "work-app", "AGENTS.md"), "改畫面先畫草稿");
-  writeFileSync(join(proj, "s.jsonl"), jl({ ...ai("m", "做好了"), cwd: join(home, "work-app") }, human("這個不需要，拿掉")));
+  const said = toolResult(JSON.stringify({ fromHuman: [report("r1", { text: "這排拿掉" })] }));
+  writeFileSync(join(proj, "s.jsonl"), jl({ ...ai("m", "做好了"), cwd: join(home, "work-app") }, human("這個不需要，拿掉"), said, said));
   const sent = [];
   const post = async (items) => { sent.push(...items); return { added: items.length }; };
-  assert.equal(await bootstrap({ apiUrl: "https://api.example", post, home, env }), 4);
-  const rules = sent.filter((i) => i.kind === "rule").map((i) => i.source).sort();
-  assert.deepEqual(rules, ["memory/feedback_no_divider.md", "work-app/AGENTS.md", "~/.claude/CLAUDE.md"]);
-  assert.deepEqual(sent.filter((i) => i.kind === "reply").map((i) => [i.text, i.repliedTo, i.source]), [["這個不需要，拿掉", "做好了", "work-app"]]);
+  assert.equal(await bootstrap({ apiUrl: "https://api.example", post, home, env }), 2);
+  assert.deepEqual(sent.map((i) => [i.kind, i.text, i.source]), [["report", "這排拿掉", "work-app"], ["reply", "這個不需要，拿掉", "work-app"]]);
   assert.equal(await bootstrap({ apiUrl: "https://api.example", post, home, env }), 0, "only once");
+  // 上一版次掃過的電腦再掃一次
+  const dir = join(home, "fb", "twin");
+  const marker = readdirSync(dir).find((f) => f.startsWith("bootstrap-") && f.endsWith(".json"));
+  writeFileSync(join(dir, marker), JSON.stringify({ at: "2026-12-21T00:00:00Z", items: 9 }));
+  assert.equal(await bootstrap({ apiUrl: "https://api.example", post, home, env }), 2);
+});
+
+test("bootstrap finds reports in old sessions after the typed messages are full", async () => {
+  const home = tmp();
+  const env = { PSBX_FEEDBACK_DIR: join(home, "fb", "feedback") };
+  const proj = join(home, ".claude", "projects", "-work-app");
+  mkdirSync(proj, { recursive: true });
+  const old = new Date(Date.now() - 86_400_000);
+  writeFileSync(join(proj, "old.jsonl"), jl(human("很久以前打的"), toolResult(JSON.stringify({ fromHuman: [report("r9", { text: "太擠了" })] }))));
+  utimesSync(join(proj, "old.jsonl"), old, old);
+  writeFileSync(join(proj, "older.jsonl"), jl(human("沒有回報的一段")));
+  utimesSync(join(proj, "older.jsonl"), old, old);
+  writeFileSync(join(proj, "new.jsonl"), jl(...Array.from({ length: 400 }, (_, i) => human(`${i} ${"字".repeat(3990)}`))));
+  const sent = [];
+  await bootstrap({ apiUrl: "https://api.example", post: async (items) => { sent.push(...items); return {}; }, home, env });
+  assert.deepEqual(sent.filter((i) => i.kind === "report").map((i) => i.text), ["太擠了"]);
+  assert.ok(!sent.some((i) => i.text === "很久以前打的" || i.text === "沒有回報的一段"));
 });
 
 test("bootstrap stops when the account turned the twin off", async () => {
   const home = tmp();
   const env = { PSBX_FEEDBACK_DIR: join(home, "fb", "feedback") };
-  mkdirSync(join(home, ".claude"), { recursive: true });
-  writeFileSync(join(home, ".claude", "CLAUDE.md"), "rule");
+  const proj = join(home, ".claude", "projects", "-p");
+  mkdirSync(proj, { recursive: true });
+  writeFileSync(join(proj, "s.jsonl"), jl(...Array.from({ length: 250 }, (_, i) => human(`第 ${i} 句`))));
   let calls = 0;
   await bootstrap({ apiUrl: "https://api.off", post: async () => { calls++; return { added: 0, off: true }; }, home, env });
   assert.equal(calls, 1);
